@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +37,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import io.github.daqinshihuang.sesame.BuildConfig
 import io.github.daqinshihuang.sesame.ui.settings.TodayStatusPolicy
 import io.github.daqinshihuang.sesame.util.TodayReportClient
 import kotlinx.coroutines.Dispatchers
@@ -125,6 +129,18 @@ fun TodayReportScreen(activity: MiuixTodayActivity) {
     }
 
     LaunchedEffect(Unit) { load() }
+    // 回到前台再拉一次：页面只拉一次的话，从后台切回来会一直显示上次的快照（版本号也停在旧值）
+    var firstResumeConsumed by remember { mutableStateOf(false) }
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                // 首次 ON_RESUME 与 LaunchedEffect 的首次拉取重合，跳过以免发两次请求
+                if (!firstResumeConsumed) firstResumeConsumed = true else load()
+            }
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
 
     if (showClearConfirm) {
         ConfirmDialog(
@@ -155,7 +171,7 @@ fun TodayReportScreen(activity: MiuixTodayActivity) {
                 }
             )
         },
-        containerColor = MiuixTheme.colorScheme.surface
+        containerColor = glassPageContainerColor()
     ) { padding ->
         Column(
             modifier = Modifier
@@ -189,6 +205,31 @@ fun TodayReportScreen(activity: MiuixTodayActivity) {
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         fontSize = 12.sp
                     )
+                    // 版本对不上就直说：要么页面停在旧快照，要么内置的模块不是这一版
+                    TodayStatusPolicy.versionMismatchHint(
+                        snapshot?.version.orEmpty(),
+                        BuildConfig.VERSION_NAME
+                    )?.let { hint ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = hint,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    // 快照放久了会把旧数字当现状，超过阈值就标注
+                    TodayStatusPolicy.staleHint(
+                        snapshot?.generatedAt ?: 0L,
+                        System.currentTimeMillis(),
+                        TodayStatusPolicy.STALE_AFTER_MS
+                    )?.let { hint ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = hint,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            fontSize = 12.sp
+                        )
+                    }
                     if (TodayStatusPolicy.shouldShowRetry(report != null, error, loading, clearing)) {
                         Spacer(Modifier.height(8.dp))
                         TextButton(text = TodayStatusPolicy.retryText(), onClick = { load() })
@@ -239,6 +280,20 @@ fun TodayReportScreen(activity: MiuixTodayActivity) {
                 )
                 if (snapshot != null && snapshot.generatedAt > 0) {
                     CompactRow(title = "快照时间", value = timeOf(snapshot.generatedAt))
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            // 当日耗时/失败率：宿主已按累计耗时倒序，页面只取前几项，不自己再排序
+            val moduleStats = snapshot?.moduleStats.orEmpty()
+            SmallTitle(text = "耗时·失败率·${moduleStats.size}个")
+            CardColumn {
+                if (moduleStats.isEmpty()) {
+                    CompactRow(title = "暂无统计", value = "跑完一轮后在这里看耗时 TOP")
+                } else {
+                    moduleStats.take(5).forEachIndexed { index, stat ->
+                        ModuleStatRow(index + 1, stat)
+                    }
                 }
             }
 
@@ -498,8 +553,43 @@ private fun CompactRow(
     }
 }
 
-/** 模块状态的颜色：运行中用主色，异常用 error，跳过/完成用次要色 */
+/** 当日统计的一行：模块名 + 轮数/累计耗时，第二行只列异常项，短到不挤标题。 */
 @Composable
+private fun ModuleStatRow(index: Int, stat: TodayReportClient.ModuleStat) {
+    val failed = stat.failed + stat.cancelled
+    val hasIssue = failed > 0 || stat.restricted > 0 || stat.risk > 0
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "$index. ${stat.name}",
+                color = MiuixTheme.colorScheme.onBackground,
+                fontSize = 14.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "${stat.runs}轮 · ${costOf(stat.totalMs)}",
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                fontSize = 12.sp
+            )
+        }
+        val extras = ArrayList<String>(4)
+        if (stat.avgMs > 0) extras.add("均${costOf(stat.avgMs)}")
+        if (stat.runs > 0) extras.add("失败$failed/${stat.runs}")
+        if (stat.restricted > 0) extras.add("受限${stat.restricted}")
+        if (stat.risk > 0) extras.add("1009×${stat.risk}")
+        if (extras.isNotEmpty()) {
+            Text(
+                text = extras.joinToString("・"),
+                color = if (hasIssue) MiuixTheme.colorScheme.error else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                fontSize = 11.sp
+            )
+        }
+    }
+}
+
+/** 模块状态的颜色：运行中用主色，异常用 error，跳过/完成用次要色 */@Composable
 private fun moduleColor(module: TodayReportClient.Module): Color = when (module.state) {
     "running" -> MiuixTheme.colorScheme.primary
     "failed", "cancelled" -> MiuixTheme.colorScheme.error

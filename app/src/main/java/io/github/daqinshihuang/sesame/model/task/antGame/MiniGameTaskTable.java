@@ -437,11 +437,17 @@ public final class MiniGameTaskTable {
                 }
                 List<Game> loaded = loadFromFile(file);
                 if (loaded != null && !loaded.isEmpty() && !hasTableRevision(loaded)) {
-                    // 旧版磁盘表：先备份，再用按 GameTask.js 重算的内置表重建
-                    FileUtil.write2File(FileUtil.readFromFile(file),
-                            new File(file.getAbsolutePath() + ".bak"));
-                    writeDefaultTable(file, defaultGames);
-                    loaded = loadFromFile(file);
+                    // 旧版磁盘表：先备份原始内容，再用按 GameTask.js 重算的内置表重建
+                    String oldRaw = FileUtil.readFromFile(file);
+                    File bak = new File(file.getAbsolutePath() + ".bak");
+                    // 静态初始化块里不能 return，改用 else 分支：备份失败就保留旧表，不做重建
+                    if (FileUtil.write2File(oldRaw, bak)) {
+                        writeDefaultTable(file, defaultGames);
+                        loaded = loadFromFile(file);
+                    } else {
+                        Log.err("MiniGameTaskTable",
+                                WriteResultPolicy.failedText("旧版小游戏表备份") + "，暂不重建以免丢失用户数据：" + bak);
+                    }
                 }
                 if (loaded != null && !loaded.isEmpty()) {
                     games = loaded;
@@ -511,6 +517,24 @@ public final class MiniGameTaskTable {
     /** 取游戏元信息；未收录返回 null。 */
     public static Game get(String appId) {
         return appId == null ? null : TABLE.get(appId);
+    }
+
+    /** 按任务标题反查已收录游戏：取标题中出现的最长游戏名，避免短名误配；未命中返回 null。 */
+    public static Game byTitle(String title) {
+        if (title == null || title.isEmpty()) {
+            return null;
+        }
+        Game best = null;
+        int bestLen = 0;
+        for (Game game : TABLE.values()) {
+            if (game.name == null || game.name.isEmpty() || game.name.length() <= bestLen
+                    || !title.contains(game.name)) {
+                continue;
+            }
+            best = game;
+            bestLen = game.name.length();
+        }
+        return best;
     }
 
     /** 游戏版本号；未收录返回空串。 */

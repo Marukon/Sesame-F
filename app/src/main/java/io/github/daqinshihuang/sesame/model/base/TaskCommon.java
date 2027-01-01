@@ -11,7 +11,9 @@ import java.util.regex.Pattern;
 
 import io.github.daqinshihuang.sesame.model.normal.base.BaseModel;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.util.ModuleStats;
 import io.github.daqinshihuang.sesame.util.TimeUtil;
+import io.github.daqinshihuang.sesame.util.TodayLedger;
 
 public class TaskCommon {
 
@@ -45,6 +47,8 @@ public class TaskCommon {
         MODULE_LABELS.put("AntOcean", "神奇海洋");
         MODULE_LABELS.put("AntStall", "蚂蚁新村");
         MODULE_LABELS.put("AntSports", "运动");
+        // 森林走单独的精确文案检测，但统计口径必须与模块任务名（AntForestV2#getName）一致
+        MODULE_LABELS.put("AntForest", "森林");
     }
 
     /** 本轮是否检测到蚂蚁森林封禁；收能量、蹲点收取、好友浇水、返水需按轮次跳过。 */
@@ -110,6 +114,7 @@ public class TaskCommon {
         if (moduleRestrictTips.putIfAbsent(module, text) != null) {
             return;
         }
+        ModuleStats.noteRestricted(statModuleKey(module));
         Log.record(moduleLabel(module) + "已被限制🚫（服务器提示：" + text
                 + "）；本轮跳过该模块任务，下一轮重新检测");
     }
@@ -118,6 +123,18 @@ public class TaskCommon {
     public static String moduleLabel(String module) {
         String label = MODULE_LABELS.get(module);
         return label == null ? module : label;
+    }
+
+    /**
+     * 统计口径下的模块名：优先用线程绑定的台账模块名，与耗时统计键保持一致；
+     * 没有绑定（如 RPC 线程）才退回中文标签，避免同一模块被拆成两条统计。
+     */
+    private static String statModuleKey(String module) {
+        TodayLedger.Entry entry = TodayLedger.current();
+        if (entry != null && entry.module != null && !entry.module.isEmpty()) {
+            return entry.module;
+        }
+        return moduleLabel(module);
     }
 
     /** 该模块本轮是否已受限。 */
@@ -141,6 +158,9 @@ public class TaskCommon {
         if (module == null || module.isEmpty()) {
             return;
         }
+        ModuleStats.noteRiskControl(statModuleKey(module));
+        // 命中风控即给该模块整体降速：节流键以「模块Tag.」开头，重复命中继续翻倍，5 分钟后自动恢复
+        TaskRateLimiter.reportModuleRisk(module, 1000L);
         long now = System.currentTimeMillis();
         Deque<Long> hits = riskControlHits.computeIfAbsent(module, key -> new ArrayDeque<>());
         synchronized (hits) {
@@ -203,6 +223,9 @@ public class TaskCommon {
         }
         forestRestricted = true;
         forestRestrictTip = resultDesc;
+        // 与其它模块的受限分支口径一致：森林受限也要计入 ModuleStats，
+        // 否则「本轮汇总」「今日概览」里受限轮数永远是 0。本方法首行已挡重复，同一轮只计一次。
+        ModuleStats.noteRestricted(statModuleKey("AntForest"));
         // 记录页只留一句结论：模块名 + 状态图标 + 剩余天数；
         // 服务器原文、跳过范围与重测说明都属于过程信息，不再往记录里堆。
         StringBuilder msg = new StringBuilder("蚂蚁森林⛔已被封禁");

@@ -99,6 +99,13 @@ public class AntOcean extends ModelTask {
     }
 
     /**
+     * 海洋随机任务里可直接 finishTask 完成、再 receiveTaskAward 领奖的类型：
+     * 跳转虽是 render 网页会场，但服务端支持直接上报完成并转为 FINISHED（抓包验证）。
+     */
+    private static final Set<String> DIRECT_FINISH_TASK_TYPES =
+            new HashSet<>(Arrays.asList("ANTOCEAN_GONGYI", "DAOLIU_GUGONG", "DAOLIU_MEISHIHONGBAO"));
+
+    /**
      * 获取任务名称
      *
      * @return 海洋任务名称
@@ -150,7 +157,7 @@ public class AntOcean extends ModelTask {
         modelFields.addField(antfishCollectAppraise = new BooleanModelField("antfishCollectAppraise", "海洋摸鱼 | 点赞收取", false).setDependsOn("antfishEnable"));
         modelFields.addField(antfishAutoTask = new BooleanModelField("antfishAutoTask", "海洋摸鱼 | 摸鱼任务", false).setDependsOn("antfishEnable"));
         modelFields.addField(AutoAntOceanFishBlackList = new BooleanModelField("AutoAntOceanFishBlackList", "海洋摸鱼 | 自动黑名单", true).setDependsOn("antfishAutoTask"));
-        modelFields.addField(AntOceanFishBlackList = new SelectModelField("AntOceanFishBlackList", "摸鱼任务 | 黑名单列表", new LinkedHashSet<>(), AlipayAntOceanFishBlackList::getList).setDependsOn("AutoAntOceanFishBlackList"));
+        modelFields.addField(AntOceanFishBlackList = new SelectModelField("AntOceanFishBlackList", "海洋摸鱼丨黑名单列表", new LinkedHashSet<>(), AlipayAntOceanFishBlackList::getList).setDependsOn("AutoAntOceanFishBlackList"));
         return modelFields;
     }
 
@@ -1296,7 +1303,7 @@ try {
             String sceneCode = task.getString("sceneCode");
             String taskType = task.getString("taskType");
             // 答题任务走独立流程
-            if (taskTitle.equals("每日任务：答题学海洋知识")) {
+            if (isOceanAnswerTask(taskType, taskTitle, bizInfo.optString("taskJumpUrl", ""))) {
                 if (answerQuestion()) {
                     Log.forest("海洋任务🧾完成[" + taskTitle + "]");
                     return true;
@@ -1597,6 +1604,12 @@ try {
     }
 
     // 海洋答题任务
+    private static boolean isOceanAnswerTask(String taskType, String taskTitle, String taskJumpUrl) {
+        return (taskType != null && taskType.contains("ANTOCEAN_DATI_PINTU"))
+                || (taskTitle != null && taskTitle.contains("答题学海洋"))
+                || (taskJumpUrl != null && taskJumpUrl.contains("ANTOCEAN_DATI_PINTU"));
+    }
+
     private static Boolean answerQuestion() {
         // 与海洋其它任务一致：当天成功过就不再重复请求（服务端的 answered 只作兜底）
         if (oceanFlagToday("Ocean::ANSWER_QUESTION")) {
@@ -2481,8 +2494,13 @@ try {
                         Log.forest("海洋摸鱼🐟摸到了[" + displayName + "]的鱼获得" + popup.optInt("rightsNums", 0) + "g能量");
                         Toast.show("海洋摸鱼🐟获得" + popup.optInt("rightsNums", 0) + "g能量");
                     } else {
-                        Log.forest("海洋摸鱼🐟[" + popup.optString("name", "") + "]" + popup.optInt("rightsNums", 0) + "g");
-                        Toast.show("海洋摸鱼🐟获得" + popup.optInt("rightsNums", 0) + "g能量");
+                        String popupName = popup.optString("name", "");
+                        int popupEnergy = popup.optInt("rightsNums", 0);
+                        // 服务端的 name 常自带克数（摸到纯能量66g），后面再拼一次会变成「66g]66g」
+                        boolean nameHasEnergy = popupEnergy > 0 && popupName.contains(popupEnergy + "g");
+                        Log.forest("海洋摸鱼🐟[" + popupName + "]"
+                                + (popupEnergy > 0 && !nameHasEnergy ? popupEnergy + "g" : ""));
+                        Toast.show("海洋摸鱼🐟获得" + popupEnergy + "g能量");
                     }
 
                     totalEnergy += energyGain;

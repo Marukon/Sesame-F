@@ -72,6 +72,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -413,9 +414,24 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
             listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
         }
     }
+    // 是否手动翻看过历史：用手指拖动/甩动那一刻置位，滑回最新一条后复位。
+    // 不能用 firstVisibleItemIndex==0 当「要不要继续跟随」的判据：新日志插在索引 0，
+    // 列表按 key 锚住旧内容后索引会变成 N，读循环把它当成「人在翻历史」而停止读取与跟随，
+    // 画面就永远停在中间、内容一路压到底栏下面，且再也不自己回来。
+    var userLeftBottom by remember { mutableStateOf(false) }
+    LaunchedEffect(listState) {
+        // 只在「滚动中且已离开最新一条」时置位：程序 scrollToItem(0) 也会短暂触发
+        // isScrollInProgress，不看 atBottom 会把程序跟随误判成「用户在翻历史」。
+        snapshotFlow { listState.isScrollInProgress && !atBottom }
+            .collect { if (it) userLeftBottom = true }
+    }
+    LaunchedEffect(listState) {
+        snapshotFlow { atBottom }.collect { if (it) userLeftBottom = false }
+    }
 
     // 切换分类时回到最新（列表 reverseLayout，0 即最新一条）
     LaunchedEffect(currentTab, account) {
+        userLeftBottom = false
         listState.scrollToItem(0)
     }
 
@@ -438,6 +454,9 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
         entries = mergeLogParts(firstParts)
         runtimeAnchors = anchors
         loaded = true
+        // 首屏直接停在最新一条：reverseLayout 下索引 0 在底部。数据没到位时前面的 scrollToItem 是空操作，
+        // 不补这一下会停在最旧的一条，用户得手动往上滑才能看到最新日志。
+        listState.scrollToItem(0)
         while (true) {
             delay(LOG_REFRESH_INTERVAL_MS)
             if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
@@ -445,9 +464,15 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
             }
             // 用户翻看历史或正在拖动时先暂停读取。读取器会推进文件偏移，
             // 如果先读后丢弃新增内容，回到底部后就再也看不到这批日志。
-            if (!autoFollow || listState.isScrollInProgress || !atBottom) {
+            if (!autoFollow || listState.isScrollInProgress || userLeftBottom) {
                 continue
             }
+            /*
+             * 先记下「读取前是否贴底」。新日志是插到索引 0（底部）的，列表会按 key 锚住原来那条，
+             * 插入完成后再看 firstVisibleItemIndex 已经不是 0 —— 原来放在重组后判断的跟随因此永远错过，
+             * 表现就是新日志来了要手动往上滑一下才看得到。
+             */
+            val stickToNewest = !listState.isScrollInProgress && !userLeftBottom
             val parts = withContext(Dispatchers.IO) {
                 syncHostLogs()
                 currentTab.types.map { readers.getValue(it).poll(it.forAccount(account)) }
@@ -460,13 +485,17 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
             lastParts = parts
             entries = mergeLogParts(parts)
             revision++
+            // 读取期间用户如果已经开始自己滑，就不再抢滚动位置
+            if (stickToNewest && !listState.isScrollInProgress) {
+                listState.scrollToItem(0)
+            }
         }
     }
 
     // 有新日志时仅在「人就在最新处、且没有手动滑动」时跟随:
     // 手动翻看历史期间绝不改动滚动位置,否则每秒新增的日志会把你反复顶跑
     LaunchedEffect(revision) {
-        if (entries.isNotEmpty() && autoFollow && !listState.isScrollInProgress && atBottom) {
+        if (entries.isNotEmpty() && autoFollow && !listState.isScrollInProgress && !userLeftBottom) {
             listState.scrollToItem(0)
         }
     }
@@ -572,9 +601,11 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
                         // 左右只留 8dp：日志折行多，沿用全局 14dp 会明显浪费横向空间
                         modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
                         verticalArrangement = Arrangement.Top,
-                        // reverseLayout 会交换内容起点/终点的 padding：top 对应列表起点（屏幕底部），
-                        // bottom 对应列表终点（屏幕顶部）。按物理方向填反会导致正文穿到玻璃头下面。
-                        contentPadding = PaddingValues(top = listBottomPad, bottom = 8.dp + headerDp)
+                        // top/bottom 仍是物理方向：reverseLayout 只把「起点」挪到屏幕底部，
+                        // 起点留白取的是 contentPadding.bottom，top 依然留给屏幕顶部。
+                        // 底部要留出悬浮底栏（含系统导航栏）的高度，否则最新一条会被压在底栏下；
+                        // 顶部留出玻璃头高度，滚到最早一条时不会穿到玻璃头下面。
+                        contentPadding = PaddingValues(top = 8.dp + headerDp, bottom = 8.dp + listBottomPad)
                     ) {
                         itemsIndexed(
                             displayList,
@@ -614,7 +645,9 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
                 LogQuickScrollbar(
                     listState = listState,
                     itemCount = displayList.size,
-                    onScrollingChanged = { quickScrolling = it },
+                    // 滚轮是瞬时 scrollToItem，不会触发 isScrollInProgress，
+                    // 这里同步记下「人手动跳走了」，否则下一次日志刷新会把位置抢回最新一条
+                    onScrollingChanged = { quickScrolling = it; if (it) userLeftBottom = true },
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .padding(top = headerDp + 8.dp, bottom = listBottomPad, end = 3.dp)

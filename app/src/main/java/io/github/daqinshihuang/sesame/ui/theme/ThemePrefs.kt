@@ -77,8 +77,8 @@ object ThemePrefs {
             val pkg = activeTheme
             if (!pkg.isDeclarative) return "classic"
             val def = pkg.effectiveSettings().firstOrNull { it.binding == BINDING_CLASSIC_TEXT_STYLE }
-                ?: return "classic"
-            return settingValues[def.key] ?: def.defaultValue
+            if (def != null) return settingValues[def.key] ?: def.defaultValue
+            return pkg.fixedBindings[BINDING_CLASSIC_TEXT_STYLE] ?: "classic"
         }
 
     /** 全部主题（内置 + 已导入）的设置项取值缓存，供各自主题设置页读取并触发重组 */
@@ -228,15 +228,49 @@ object ThemePrefs {
         get() {
             val pkg = activeTheme
             if (!pkg.isDeclarative) return false
-            val def = pkg.effectiveSettings().firstOrNull { it.binding == BINDING_REPLACE_HOME_ONLY } ?: return false
-            return (settingValues[def.key] ?: def.defaultValue) == "true"
+            val def = pkg.effectiveSettings().firstOrNull { it.binding == BINDING_REPLACE_HOME_ONLY }
+            if (def != null) return (settingValues[def.key] ?: def.defaultValue) == "true"
+            return pkg.fixedBindings[BINDING_REPLACE_HOME_ONLY] == "true"
         }
+
+    /**
+     * 当前生效的页面背景色。
+     * 只有内置主题声明了这项设置；导入主题一律「无」，保持主题包自带的背景与配色。
+     * 「仅替换首页」时取内置经典主题的值，与底栏/取色等绑定的来源保持一致。
+     */
+    /** 浅色模式壁纸：只接受偏亮的几张，暗色壁纸留给「深色背景」 */
+    val backdropStyle: BackdropStyle
+        get() = backdropStyleOf(BINDING_BACKDROP_STYLE).takeIf { !it.darkImage } ?: BackdropStyle.NONE
+
+    /** 深色模式专用壁纸；未选（无）时深色模式沿用 [backdropStyle] */
+    val backdropStyleDark: BackdropStyle
+        get() = backdropStyleOf(BINDING_BACKDROP_STYLE_DARK).takeIf { it == BackdropStyle.NONE || it.darkImage }
+            ?: BackdropStyle.NONE
+
+    /**
+     * 当前深浅模式下实际生效的壁纸。
+     * <p>浅色模式用「浅色背景」，深色模式用「深色背景」，两者自动切换；
+     * 深色背景留空（无）时继续沿用浅色那张，避免切到夜间后壁纸凭空消失。
+     */
+    fun backdropStyleFor(dark: Boolean): BackdropStyle =
+        if (dark) backdropStyleDark.takeIf { it != BackdropStyle.NONE } ?: backdropStyle else backdropStyle
+
+    private fun backdropStyleOf(binding: String): BackdropStyle {
+        val source = if (replaceHomeOnly) BuiltInClassicTheme else activeTheme
+        if (source.isDeclarative) return BackdropStyle.NONE
+        val def = source.effectiveSettings().firstOrNull { it.binding == binding }
+            ?: return BackdropStyle.NONE
+        val current = if (source.prefId == activeTheme.prefId) settingValues[def.key] else null
+        return BackdropStyle.fromValue(current ?: settingValueFor(source, def.key))
+    }
 
     fun logCategoryDropdown(defaultValue: Boolean): Boolean {
         val pkg = activeTheme
         if (!pkg.isDeclarative) return defaultValue
-        val def = pkg.effectiveSettings().firstOrNull { it.binding == BINDING_LOG_CATEGORY_STYLE } ?: return defaultValue
-        return (settingValues[def.key] ?: def.defaultValue) != "tabs"
+        val def = pkg.effectiveSettings().firstOrNull { it.binding == BINDING_LOG_CATEGORY_STYLE }
+        val value = if (def != null) (settingValues[def.key] ?: def.defaultValue)
+        else pkg.fixedBindings[BINDING_LOG_CATEGORY_STYLE] ?: return defaultValue
+        return value != "tabs"
     }
 
     fun hostStyle(dark: Boolean): HostThemeStyle? {
@@ -414,7 +448,13 @@ object ThemePrefs {
                     settingValueFor(source, def.key)
                 }
             }
-            return source.fixedBindings[binding]
+            return source.fixedBindings[binding] ?: when {
+                // 老版六套兼容布局默认增强玻璃；双览沿用全局偏好，与新版布局行为一致。
+                source.renderEngine == ThemeRenderEngines.COMPAT_HOME &&
+                    source.pages["home"]?.str("sesameLayout") != "DUAL" && binding == BINDING_GLASS_LEVEL -> "enhanced"
+                source.renderEngine == ThemeRenderEngines.COMPAT_HOME && binding == BINDING_GLASS_REFRACTION -> "medium"
+                else -> null
+            }
         }
         fun applySafely(binding: String, action: () -> Unit) {
             try {
@@ -438,7 +478,7 @@ object ThemePrefs {
                 else LiquidGlass.setMonetEnabled(context, it)
             }
         }
-        // 未声明液态玻璃的主题按“经典风格”处理（关闭玻璃），需要玻璃由液态玻璃主题或主题包显式声明
+        // 未声明液态玻璃的主题按经典风格处理；双览主题继承全局档位。
         applySafely(BINDING_GLASS_LEVEL) {
             val glassLevel = valueOf(BINDING_GLASS_LEVEL)?.let { glassLevelFromValue(it) } ?: GlassLevel.OFF
             if (LiquidGlass.level == glassLevel) SettingMetrics.onBindingWriteSkipped()

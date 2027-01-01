@@ -59,6 +59,7 @@ import io.github.daqinshihuang.sesame.model.task.antMember.AntMember;
 import io.github.daqinshihuang.sesame.model.task.antMember.GameCenter;
 import io.github.daqinshihuang.sesame.model.task.antMember.MidnightWindow;
 import io.github.daqinshihuang.sesame.data.ModelGroup;
+import io.github.daqinshihuang.sesame.data.PerformanceMode;
 import io.github.daqinshihuang.sesame.data.RunType;
 import io.github.daqinshihuang.sesame.data.TokenConfig;
 import io.github.daqinshihuang.sesame.data.ViewAppInfo;
@@ -87,6 +88,7 @@ import io.github.daqinshihuang.sesame.util.DevicePerf;
 import io.github.daqinshihuang.sesame.util.FileUtil;
 import io.github.daqinshihuang.sesame.util.FeatureFlagStore;
 import io.github.daqinshihuang.sesame.util.HostCrashReporter;
+import io.github.daqinshihuang.sesame.util.JankTrace;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.NetworkUtil;
 import io.github.daqinshihuang.sesame.util.NotificationUtil;
@@ -95,6 +97,7 @@ import io.github.daqinshihuang.sesame.util.RunGeneration;
 import io.github.daqinshihuang.sesame.util.Statistics;
 import io.github.daqinshihuang.sesame.util.Status;
 import io.github.daqinshihuang.sesame.util.StringUtil;
+import io.github.daqinshihuang.sesame.util.TaskCancelledException;
 import io.github.daqinshihuang.sesame.util.TimeUtil;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
 import io.github.daqinshihuang.sesame.model.task.antForest.AntForestEnergyLog;
@@ -174,6 +177,8 @@ public class ApplicationHook {
     public static final String ACTION_STATUS_REPLY = MODULE_PACKAGE_NAME + ".status";
     /** 宿主 → App：账号列表同步结果回包，必须 setPackage 定向 */
     public static final String ACTION_ACCOUNT_SYNC_REPLY = MODULE_PACKAGE_NAME + ".accountsync";
+    /** 宿主 → App：「获取最新版本号」回包（newestVersion / newestVersionCode / phase） */
+    public static final String ACTION_UPDATE_VERSION_REPLY = MODULE_PACKAGE_NAME + ".updateversion";
 
     /**
      * control 通道接受的 op。{@code rpctest} 绝不入内：那是「任意 method + data 打进 RPC 层」，
@@ -183,7 +188,7 @@ public class ApplicationHook {
     private static final java.util.Set<String> CONTROL_OPS = new java.util.HashSet<>(java.util.Arrays.asList(
             "restart", "reloadConfig", "execute", "manualTask", "status", "openProfile", "forestQuery", "walkPath",
             "syncAccounts", "refreshNotice", "switchExecute", "refreshCooperateList", "deleteFriend", "pushConfig",
-            "forestThrottle", "memberExchange"));
+            "forestThrottle", "memberExchange", "queryUpdateVersion"));
     /** 森林查询允许的 method，与扩展页按钮一一对应 */
     private static final java.util.Set<String> FOREST_QUERY_METHODS = new java.util.HashSet<>(java.util.Arrays.asList(
             "getWateredItems", "getWateringItems", "getTreeItems", "getNewTreeItems",
@@ -236,6 +241,11 @@ public class ApplicationHook {
     private static volatile Context context = null; // 全局上下文，对应 Kotlin 的 appContext
     @SuppressLint("StaticFieldLeak")
     private static volatile Service service; // 目标 Service 实例，也是 Context 子类
+
+    /** 当前宿主前台服务实例（可能为 null）；常驻通知借它启动前台服务，服务销毁后由主机侧解绑 */
+    public static Service getHostService() {
+        return service;
+    }
 
     @Getter
     private static volatile AlipayVersion alipayVersion = new AlipayVersion("");
@@ -356,6 +366,15 @@ public class ApplicationHook {
     private static PowerManager.WakeLock wakeLock;
 
     /**
+     * 「保持唤醒」单次持锁上限：与单模块看门狗同一量级，收尾漏放时也会自动释放，
+     * 不会因为异常路径把 CPU 一直钉在清醒状态。
+     */
+    private static final long TASK_WAKE_LOCK_TIMEOUT_MS = 30 * 60_000L;
+
+    /** 唤醒锁申请失败只记一次，避免每轮任务都刷一行 */
+    private static volatile boolean taskWakeLockWarned = false;
+
+    /**
      * WiFi 锁：防止系统在息屏/深睡时关掉 WiFi 射频。
      * <p>与 {@link #wakeLock} 分工不同：{@code PARTIAL_WAKE_LOCK} 只保证 CPU 不睡，
      * 而闹钟唤醒时 WiFi 射频可能仍在休眠（系统 WiFi 省电策略），
@@ -409,6 +428,74 @@ public class ApplicationHook {
         ApplicationHook.offline = offline;
     }
 
+    /**
+     * RPC 桥是否就绪(初始化完成且桥已成功加载): 启动屏障判定用。
+     * rpcBridge 只在 load() 成功后才挂全局(见 initHandler), 因此非 null 即代表反射成员可用。
+     */
+    public static boolean isRpcBridgeReady() {
+        return init && rpcBridge != null;
+    }
+
+    /** 启动保护线程快照是否已落盘(每进程只落一次, 避免风暴期间反复刷错误日志) */
+    private static volatile boolean bootStormThreadDumped = false;
+
+    /**
+     * 启动保护触发时 dump 一次全部线程栈(重点线程优先), 写进错误日志。
+     * <p>启动风暴意味着上一代进程大概率被 ANR/崩溃杀死, 此时保留的线程栈是
+     * 定位「关键线程阻塞」最直接的证据; 宿主自身线程数量巨大, 只保留
+     * 主线程与模块相关线程, 并限制总长度防止日志文件爆炸。
+     */
+    private static void dumpThreadsOnBootStorm() {
+        if (bootStormThreadDumped) {
+            return;
+        }
+        bootStormThreadDumped = true;
+        try {
+            StringBuilder sb = new StringBuilder(2048);
+            sb.append("启动保护线程快照(启动风暴#本进程一次):\n");
+            int written = 0;
+            for (Map.Entry<Thread, StackTraceElement[]> e : Thread.getAllStackTraces().entrySet()) {
+                Thread th = e.getKey();
+                StackTraceElement[] st = e.getValue();
+                if (th == null || st == null || st.length == 0) {
+                    continue;
+                }
+                String name = th.getName();
+                boolean interesting = "main".equals(name)
+                        || name.contains("Sesame") || name.contains("sesame")
+                        || name.contains("MAIN_TASK") || name.contains("ModelTask")
+                        || name.contains("RPC") || name.contains("Rpc")
+                        || name.contains("pool");
+                if (!interesting) {
+                    continue;
+                }
+                /*
+                 * 只留「线程名 + 状态 + 前 6 帧」：完整栈里大量 sleep/park/await 帧既没有信息量，
+                 * 又会把异常页刷成几十条 at xxx，真正的故障行被埋掉。每个线程 6 帧足够看出卡在哪个调用。
+                 */
+                sb.append('[').append(name).append("] ").append(th.getState()).append('\n');
+                int frames = Math.min(st.length, 6);
+                for (int i = 0; i < frames; i++) {
+                    sb.append("  at ").append(st[i]).append('\n');
+                }
+                if (st.length > frames) {
+                    sb.append("  ...(").append(st.length - frames).append(" 帧略)\n");
+                }
+                written++;
+                if (sb.length() > 6_000) {
+                    sb.append("...(快照超长截断)\n");
+                    break;
+                }
+            }
+            if (written == 0) {
+                sb.append("(无匹配的重点线程)\n");
+            }
+            Log.error(sb.toString());
+        } catch (Throwable t) {
+            Log.err(TAG, "启动保护线程快照失败:", t);
+        }
+    }
+
     static void setRuntimeFrameworkInfo(String name, boolean rootKnown, boolean root, String moduleApkPath) {
         runtimeFrameworkName = name;
         runtimeFrameworkRootKnown = rootKnown;
@@ -436,6 +523,8 @@ public class ApplicationHook {
             if (app != null) {
                 sendStatusBroadcast(app);
             }
+            // 卡顿归因：开关关闭时本调用直接返回，不注册任何回调
+            JankTrace.sync(app);
         } catch (Throwable t) {
             // 模块激活相关步骤（配置加载/激活标记/激活广播）失败必须可见，否则「模块没生效」毫无线索
             Log.printStackTrace(TAG + " onModernModuleLoaded", t);
@@ -716,10 +805,25 @@ public class ApplicationHook {
                         } catch (Throwable th) {
                             Log.err(TAG, "checkPendingProfile in onResume err:", th);
                         }
+                        // 隐藏支付宝底栏按钮（理财/视频/消息），移植自 Sesame-M
+                        try {
+                            if (param.thisObject instanceof Activity) {
+                                AlipayTabHook.syncTabs((Activity) param.thisObject);
+                            }
+                        } catch (Throwable th) {
+                            Log.err(TAG, "AlipayTabHook.syncTabs in onResume err:", th);
+                        }
                     }
                 });
             } catch (Throwable t) {
                 Log.err(TAG, "hook Activity.onResume err:", t);
+            }
+            // 支付宝底栏隐藏：独立挂载（不依赖 onResume 那条链是否启用）。
+            // 挂上后由 syncTabs 每次读 appConfig.json，未勾选时只做一次 stat 就返回。
+            try {
+                AlipayTabHook.install();
+            } catch (Throwable t) {
+                Log.err(TAG, "AlipayTabHook.install err:", t);
             }
             // 支付宝以小窗/分屏形态在前台时，被模块 App 拉起只是抢到窗口焦点，不会重新走 onResume，
             // 标记就没人消费，最后落到兜底广播——那条路要在后台任务里启动页面，系统必补一个中转页。
@@ -785,22 +889,18 @@ public class ApplicationHook {
                                 int checkInterval = 0;
                                 try {
                                     checkInterval = BaseModel.getCheckInterval().getValue();
+                                    if (PerformanceMode.isMinInterval()) {
+                                        // 主任务轮次固定保留 1 秒下限，不采用请求间隔的 0，避免空转占满 CPU。
+                                        checkInterval = (int) PerformanceMode.MIN_MAIN_INTERVAL_MS;
+                                    }
                                     if (!init) {
                                         return;
                                     }
-                                    // 自动切号：切号中/轮次等待中不再启动新一轮任务
+                                    // 自动切号正在执行（切号中）：不再启动新一轮任务
                                     if (AccountSwitchController.isPaused()) {
                                         Log.record("自动切号中，暂停任务执行");
                                         return;
                                     }
-                                    /*
-                                     * 轮次等待期间：常态保持账号已经切回来了，
-                                     * 要停着等「切号轮次间隔」再开始下一轮 ——
-                                     * 这里不能让它按执行间隔自己跑一轮，
-                                     * 否则「切回常态账号 → 又执行一次任务」。
-                                     * <p>这一轮不跑任务，但要排上下一跳，
-                                     * 否则任务链会断。
-                                     */
                                     /*
                                      * 跨账号执行进行中：当前账号的任务不该起跑。
                                      * <p>这时支付宝可能正停在别的账号上，
@@ -814,7 +914,27 @@ public class ApplicationHook {
                                                 + (checkInterval > 0 ? checkInterval : FALLBACK_INTERVAL));
                                         return;
                                     }
-                                    if (AccountSwitchController.isRoundWaiting()) {
+                                    /*
+                                     * 轮次等待期间：只停「切号」，不停「干活」。
+                                     * <p>常态保持账号切回来之后仍可能有没做完的任务
+                                     * （浇水/收能量/喂鸡等），原先这里直接跳过整轮，
+                                     * 于是保持账号要一直干等到「切号轮次间隔」结束，
+                                     * 也就是用户反馈的「常驻账号在等待期完全不干活」。
+                                     * <p>现在按普通轮次再跑一轮：不切号（tick 走 awaitingResume
+                                     * 分支，根本到不了切号判定）、不动 resumeAt、不打断轮次计时。
+                                     * 补跑由 AccountSwitchController 节流（间隔不小于常规检查周期），
+                                     * 定时切号到点仍由 tick 优先抢占。
+                                     * 没配常态保持账号、当前登录的不是保持账号、或还没到补跑点时，
+                                     * 仍走原来的「暂不执行任务」并排下一跳。
+                                     */
+                                    boolean roundWaitCatchUp = AccountSwitchController.isRoundWaiting()
+                                            && AccountSwitchController.tryRoundWaitCatchUp(
+                                                    checkInterval > 0 ? checkInterval : FALLBACK_INTERVAL);
+                                    if (roundWaitCatchUp) {
+                                        Log.record("轮次等待中·保持账号补跑（本次等待第 "
+                                                + AccountSwitchController.getRoundWaitCatchUpCount()
+                                                + " 次，只跑任务不切号）");
+                                    } else if (AccountSwitchController.isRoundWaiting()) {
                                         Log.record("轮次等待中，暂不执行任务");
                                         execDelayedHandler(checkInterval > 0 ? checkInterval : FALLBACK_INTERVAL);
                                         /*
@@ -830,7 +950,9 @@ public class ApplicationHook {
                                                 AccountSwitchController.getRoundResumeAt());
                                         return;
                                     }
-                                    Log.record("应用版本：" + alipayVersion.getVersionString());
+                                    AlipayVersionProfile versionProfile = AlipayVersionProfile.current();
+                                    Log.record("应用版本：" + alipayVersion.getVersionString()
+                                            + "，适配档位 " + versionProfile.accountSegment + " / " + versionProfile.captchaSegment);
                                     Log.record("模块版本：" + modelVersion);
                                     Log.record("开始执行");
                                     /*
@@ -840,7 +962,9 @@ public class ApplicationHook {
                                      * 任务会继续按「今日已达上限」跳过，看起来像功能失效。
                                      */
                                     updateDay();
-                                    if (lastExecTime + 2000 > System.currentTimeMillis()) {
+                                    long duplicateWindow = PerformanceMode.isMinInterval()
+                                            ? PerformanceMode.MIN_MAIN_INTERVAL_MS : 2000L;
+                                    if (lastExecTime + duplicateWindow > System.currentTimeMillis()) {
                                         Log.record("执行间隔较短，跳过执行");
                                         // 重复入口不能推迟已有的快速重试/定时排期；没有排期时才补一条常规下一跳
                                         if (!tickScheduled) {
@@ -856,8 +980,11 @@ public class ApplicationHook {
                                      * 这时再叠加自动执行/保活唤醒只会让重启更快，先跳过一轮再恢复正常。
                                      */
                                     if (bootStormDetected) {
-                                        Log.record("启动保护：宿主 " + (BOOT_STORM_WINDOW_MS / 60_000)
-                                                + " 分钟内已启动 " + bootStormCount + " 次，本轮跳过自动执行（下一轮自动恢复）");
+                                        Log.record("启动保护：本进程 " + (BOOT_STORM_WINDOW_MS / 60_000)
+                                                + " 分钟内已重启 " + bootStormCount + " 次，本轮跳过自动执行（下一轮自动恢复）");
+                                        // 可观测性: 启动风暴往往源自上一代进程被 ANR/崩溃杀死,
+                                        // 落一次线程快照到错误日志, 下次排障可直接看到挂死/阻塞点
+                                        dumpThreadsOnBootStorm();
                                         bootStormDetected = false;
                                         // 只跳过任务，不冻结切号：否则驻留再久也等不到切号判定
                                         AccountSwitchController.onRoundSkippedByBootStorm();
@@ -931,11 +1058,29 @@ public class ApplicationHook {
                                             Log.record("执行已中断：结束本轮检查，不触发重登");
                                             return;
                                         }
+                            if (isServerGuardSuspension(e)) {
+                                // 风控暂停是计划内行为：不能触发重登，也不必刷整段堆栈
+                                Log.record("服务端要求验证/限流，已按计划暂停，本轮不再重登");
+                                io.github.daqinshihuang.sesame.util.GovernanceDiagnostics.record(
+                                        "全局", "serverGuard",
+                                        io.github.daqinshihuang.sesame.util.GovernancePolicy.Reason.SERVER_PAUSE);
+                                // 不按常规执行间隔（可能 10~30 分钟）空等：60 秒后探测一次是否恢复
+                                execDelayedHandler(60_000L);
+                                return;
+                            }
                                         Log.record("执行失败：检查异常");
                                         reLogin();
                                         Log.printStackTrace(TAG, e);
                                         return;
                                     } catch (Exception e) {
+                        if (isServerGuardSuspension(e)) {
+                            Log.record("服务端要求验证/限流，已按计划暂停，本轮不再重登");
+                            io.github.daqinshihuang.sesame.util.GovernanceDiagnostics.record(
+                                    "全局", "serverGuard",
+                                    io.github.daqinshihuang.sesame.util.GovernancePolicy.Reason.SERVER_PAUSE);
+                            execDelayedHandler(60_000L);
+                            return;
+                        }
                                         Log.record("执行失败：检查异常");
                                         reLogin();
                                         Log.printStackTrace(TAG, e);
@@ -1093,6 +1238,18 @@ public class ApplicationHook {
             // 版本读取失败不应阻断与版本无关的核心 Hook；需要旧版分支的功能仍按默认新版处理。
             Log.err(TAG, "read host version err:", t);
         }
+        // 自定义版本号：必须在本模块读完真实 alipayVersion 之后再挂，否则 AlipayVersionProfile 的
+        // 版本适配会跟着伪造成旧版规则。下载拦截（只记更新包地址、不实际下载）一起在此装配。
+        try {
+            FakeVersionHook.install(classLoader);
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG + " FakeVersionHook.install", t);
+        }
+        try {
+            UpdateDownloadHook.install(classLoader);
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG + " UpdateDownloadHook.install", t);
+        }
         try {
             AlipayMiniMarkHelper.init(classLoader);
             AuthCodeHelper.init(classLoader);
@@ -1124,6 +1281,8 @@ public class ApplicationHook {
                     return;
                 }
                 MiniProgramCaptureHook.install(classLoader, processName, ApplicationHook::miniDebugEnabled);
+                // 小程序网络补通道：ariver 触发器 / 异步请求 / TinyApp 扩展，覆盖 WebView 与 OkHttp 抓不到的厂商 SDK 上报
+                MiniProgramHook.install(classLoader, processName);
                 ensureDeferredNetworkHook();
             } catch (Throwable t) {
                 Log.printStackTrace(TAG + "#延迟安装抓包 Hook", t);
@@ -1363,6 +1522,11 @@ public class ApplicationHook {
      */
     private synchronized Boolean runInit(Boolean force, boolean exec) {
         checkBootStormOnce();
+        // 上一次进程是怎么死的（API 30+ 才有历史记录）：被内存回收/被冻结回收在日志里可查，
+        // 否则「支付宝莫名消失」只能靠猜。只在宿主进程调用——查自己包不需要额外权限。
+        if (context != null) {
+            io.github.daqinshihuang.sesame.util.ProcessExitRecorder.record(context);
+        }
         destroyHandler(force);
         // destroyHandler 只是通知旧模型线程作废，它们要到下一个检查点才真正退出。
         // 这里等它们退完再建新模型，否则新旧两代任务会同时跑 ——
@@ -1405,27 +1569,42 @@ public class ApplicationHook {
                 if (io.github.daqinshihuang.sesame.data.AppConfig.INSTANCE.getBatteryPerm() && !init && !PermissionUtil.checkBatteryPermissions()) {
                     Log.record("支付宝无始终在后台运行权限");
                     mainHandler.postDelayed(() -> {
-                        if (!PermissionUtil.checkOrRequestBatteryPermissions(context)) {
-                            android.widget.Toast.makeText(context, "请授予支付宝终在后台运行权限", android.widget.Toast.LENGTH_SHORT).show();
-                        }
+                        // 双通道：先试 root 静默加白（不弹系统页），拿不到 root 再走系统授权页。
+                        // su 授权与命令等待会阻塞，不能压在刚切回来的主线程上
+                        new Thread(() -> {
+                            if (io.github.daqinshihuang.sesame.util.DozeWhitelist
+                                    .grantWithRoot(context, HOST_PACKAGE_NAME)) {
+                                Log.record(io.github.daqinshihuang.sesame.ui.settings.DozeWhitelistPolicy
+                                        .rootSuccessText());
+                                return;
+                            }
+                            mainHandler.post(() -> {
+                                if (!PermissionUtil.checkOrRequestBatteryPermissions(context)) {
+                                    android.widget.Toast.makeText(context, "请授予支付宝终在后台运行权限", android.widget.Toast.LENGTH_SHORT).show();
+                                }
+                            });
+                        }, "Sesame-DozeWhitelist").start();
                     }, 2000);
                 }
+                // 只有 load() 成功才挂到全局: 3.9.0 曾把未加载完成的桥先赋给 rpcBridge,
+                // load 抛异常后全局残留一个反射成员为 null 的桥实例,
+                // 后续请求对 null Method invoke 直接 NPE(排查报告 2.4(b) 的崩溃来源)
+                RpcBridge loadingBridge;
                 if (AppConfig.INSTANCE.getNewRpc()) {
-                    rpcBridge = new NewRpcBridge();
+                    loadingBridge = new NewRpcBridge();
                 } else {
-                    rpcBridge = new OldRpcBridge();
+                    loadingBridge = new OldRpcBridge();
                 }
-                rpcBridge.load();
+                loadingBridge.load();
+                rpcBridge = loadingBridge;
                 rpcVersion = rpcBridge.getVersion();
-                if (BaseModel.getStayAwake().getValue()) {
-                    try {
-                        PowerManager pm = (PowerManager) service.getSystemService(Context.POWER_SERVICE);
-                        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, service.getClass().getName());
-                        wakeLock.acquire();
-                    } catch (Throwable t) {
-                        Log.printStackTrace(t);
-                    }
-                }
+                /*
+                 * 「保持唤醒」不再在服务启动时长期持锁：原来 acquire() 之后从不释放，
+                 * 等于进程活着就让 CPU 整夜不睡，是用户反馈「费电」的主要来源。
+                 * 改为按「是否真的有模块任务在跑」动态申请/释放（见 syncTaskWakeLock），
+                 * 空闲时让 CPU 正常休眠；到点执行本身由 RTC_WAKEUP 闹钟拉起，不依赖常驻锁。
+                 */
+                syncTaskWakeLock(NotificationUtil.getRunningCount() > 0);
                 setWakenAtTimeAlarm();
                 installRpcRecordHook();
                 // 捕获宿主 mtopsdk 实例供 MtopSender 复用(芝麻狗/体育乐游记等); capture 常驻,
@@ -1452,12 +1631,13 @@ public class ApplicationHook {
             scheduleMidnightCash();
             // 切号/重载会清空所有子任务，整点秒杀必须在这里补排，否则到点没有任何执行
             io.github.daqinshihuang.sesame.model.task.antMember.AntMemberExchange.rearmSecKill();
+            io.github.daqinshihuang.sesame.model.task.antForest.ForestVitalitySecKill.rearm();
             if (exec) {
                 AccountSwitchController.onRunResumed(resolveLoggedUid());
                 execHandler();
                 /*
-                 * 轮次等待中的兜底：这一轮不会跑任务，没人刷新通知正文，
-                 * 状态栏会停在 runInit 里写下的「启动中」。
+                 * 轮次等待中的兜底：这一跳可能不跑任务（没配保持账号或补跑被节流），
+                 * 没人刷新通知正文，状态栏会停在 runInit 里写下的「启动中」。
                  * MAIN_TASK 线程起跳后也会写一次（那里写得更准），
                  * 这里只是防止线程没抢到执行槽时正文一直停在「启动中」。
                  */
@@ -1529,12 +1709,18 @@ public class ApplicationHook {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                     Object object = param.args[15];
-                    Object[] recordArray = rpcHookMap.remove(object);
-                    if (recordArray != null) {
-                        Log.debug("记录\n时间: " + recordArray[0] + "\n方法: " + recordArray[1] + "\n参数: " + recordArray[2] + "\n数据: " + recordArray[3] + "\n");
-                    } else {
-                        Log.debug("删除记录ID: " + object.hashCode());
+                    final Object[] recordArray = rpcHookMap.remove(object);
+                    if (recordArray == null) {
+                        return;
                     }
+                    // 只搬引用，序列化与拼串交给后台线程：这里跑在 H5 桥回调线程上
+                    RPC_DUMP.execute(() -> {
+                        try {
+                            Log.debug("记录\n时间: " + recordArray[0] + "\n方法: " + recordArray[1]
+                                    + "\n参数: " + recordArray[2] + "\n数据: " + recordArray[3] + "\n");
+                        } catch (Throwable ignored) {
+                        }
+                    });
                 }
 
             });
@@ -1789,23 +1975,40 @@ public class ApplicationHook {
         return hooked;
     }
 
-    /** 兜底: hook 静态 Mtop.build(MtopBuilder), 保证任何版本/任何发送路径都能捕获请求。 */
+    /**
+     * 兜底: hook Mtop 的 build/instance 方法, 保证任何版本/任何发送路径都能捕获请求与实例。
+     * <p>关键修复(3.9.0 在支付宝 12.12.68.8000 上「实例未捕获」的根因之一):
+     * 新版 mtopsdk 的 {@code Mtop.build(MtopBuilder)} 是<b>实例</b>方法而非静态方法,
+     * 旧实现只匹配静态 build → fallback overloads=0 → 永远抓不到实例。
+     * 现改为: 实例 build 直接捕获 thisObject(那就是宿主 Mtop 单例),
+     * 静态 instance(...) 工厂捕获返回值, 静态/实例 build 一并覆盖。
+     */
     private static void hookMtopBuild(ClassLoader cl) {
         try {
             Class<?> mtopClazz = XHelpers.findClassIfExists("mtopsdk.mtop.intf.Mtop", cl);
             if (mtopClazz == null) {
+                Log.i(TAG, "mtopsdk.mtop.intf.Mtop not ready, Mtop.build hook skipped");
                 return;
             }
             int hooked = 0;
             for (java.lang.reflect.Method m : mtopClazz.getDeclaredMethods()) {
-                if (!m.getName().equals("build") || !java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
+                String n = m.getName();
+                boolean isBuild = n.equals("build") || n.startsWith("build");
+                boolean isFactory = n.equals("instance");
+                if (!isBuild && !isFactory) {
                     continue;
                 }
+                final boolean captureThisObject = isBuild
+                        && !java.lang.reflect.Modifier.isStatic(m.getModifiers());
                 try {
                     m.setAccessible(true);
                     XHelpers.hookMember(m, new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                            // 实例方法 build: thisObject 就是宿主 Mtop 实例, 直接捕获
+                            if (captureThisObject && param.thisObject != null) {
+                                MtopSender.captureMtopInstance(param.thisObject);
+                            }
                             // 仅对真正的 MtopBuilder 参数 dump, 避免 Mtop.build 内部半成品请求刷出空 REQ
                             if (param.args != null && param.args.length > 0 && param.args[0] != null
                                     && isMtopBuilderClassName(param.args[0].getClass().getName())) {
@@ -1815,13 +2018,21 @@ public class ApplicationHook {
                                 }
                             }
                         }
+
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                            // instance(...) 工厂: 返回值就是宿主 Mtop 单例; 非 Mtop 类型由内部校验过滤
+                            if (param.getResult() != null) {
+                                MtopSender.captureMtopInstance(param.getResult());
+                            }
+                        }
                     });
                     hooked++;
                 } catch (Throwable t) {
-                    Log.i(TAG, "hook Mtop.build err: " + t);
+                    Log.i(TAG, "hook Mtop." + n + " err: " + t);
                 }
             }
-            Log.i(TAG, "hook Mtop.build fallback overloads=" + hooked);
+            Log.i(TAG, "hook Mtop build/instance fallback overloads=" + hooked);
         } catch (Throwable t) {
             Log.err(TAG, "locate Mtop.build err:", t);
         }
@@ -2123,20 +2334,20 @@ public class ApplicationHook {
                     stopHandler();
                     BaseModel.destroyData();
                     Status.unload();
-                    NotificationUtil.stop();
+                    // 宿主 Service 销毁只解绑前台资格，不取消常驻通知自愈巡检：
+                    // 否则重启失败/延迟时通知与巡检一起消失，用户看到「挂不住」
+                    NotificationUtil.stopForServiceDestroy();
                     RpcIntervalLimit.clearIntervalLimit();
                     ConfigV2.unload();
                     Model.destroyAllModel();
                     UserIdMap.unload();
                 }
                 uninstallRpcRecordHook();
+                MiniProgramHook.uninstall();
                 // 复位 MTOP dump 安装标记, 下次 initHandler 允许重新安装(mtopsdk 重载后类可能变化)
                 mtopDumpHooksInstalled = false;
                 mtopRetryCount.set(0);
-                if (wakeLock != null) {
-                    wakeLock.release();
-                    wakeLock = null;
-                }
+                releaseTaskWakeLock();
                 releaseWifiLock();
                 if (rpcBridge != null) {
                     rpcVersion = null;
@@ -2189,6 +2400,72 @@ public class ApplicationHook {
                 Log.printStackTrace(TAG, t);
             }
         }
+    }
+
+    /**
+     * 按「是否真的有模块任务在跑」同步 CPU 唤醒锁（对应配置里的「保持唤醒」）。
+     *
+     * <p>这个开关的原意是任务执行期间别让 CPU 深睡，否则 {@code Thread.sleep} /
+     * {@code Handler.postDelayed} 会一起停摆，一轮任务被拖成十几分钟甚至整轮卡死。
+     * 但原实现只在宿主服务启动时 {@code acquire()} 一次且从不释放：只要支付宝进程活着，
+     * CPU 就整夜不睡，这正是用户反馈「费电」的主要来源。
+     *
+     * <p>现在由 {@code NotificationUtil.trackTaskStart/trackTaskEnd} 驱动：
+     * 第一个模块开始跑时申请，全部结束后立刻释放；单次持锁另有 30 分钟上限兜底。
+     *
+     * @param running 当前是否仍有模块任务在运行
+     */
+    public static synchronized void syncTaskWakeLock(boolean running) {
+        boolean enabled;
+        try {
+            enabled = Boolean.TRUE.equals(BaseModel.getStayAwake().getValue());
+        } catch (Throwable t) {
+            enabled = false;
+        }
+        if (!running || !enabled) {
+            releaseTaskWakeLock();
+            return;
+        }
+        try {
+            Context ctx = context != null ? context : service;
+            if (ctx == null) {
+                return;
+            }
+            if (wakeLock == null) {
+                PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                if (pm == null) {
+                    return;
+                }
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Sesame:task");
+                wakeLock.setReferenceCounted(false);
+            }
+            if (!wakeLock.isHeld()) {
+                wakeLock.acquire(TASK_WAKE_LOCK_TIMEOUT_MS);
+                taskWakeLockWarned = false;
+                Log.i(TAG, "任务开始，持有唤醒锁（最长 30 分钟）");
+            }
+        } catch (Throwable t) {
+            if (!taskWakeLockWarned) {
+                taskWakeLockWarned = true;
+                Log.record("唤醒锁申请失败#任务执行期间 CPU 可能休眠");
+            }
+        }
+    }
+
+    /** 释放任务期唤醒锁（任务全部结束 / 卸载时调用；未持有时是空操作）。 */
+    private static synchronized void releaseTaskWakeLock() {
+        PowerManager.WakeLock current = wakeLock;
+        if (current == null) {
+            return;
+        }
+        try {
+            if (current.isHeld()) {
+                current.release();
+                Log.i(TAG, "任务结束，释放唤醒锁");
+            }
+        } catch (Throwable ignored) {
+        }
+        wakeLock = null;
     }
 
     /** 释放 WiFi 锁（重载时调用，避免旧锁泄漏），同时撤销旧的延时释放任务。 */
@@ -2336,6 +2613,18 @@ public class ApplicationHook {
      *
      * @return OK=登录态正常；NETWORK_UNAVAILABLE=网络不通，别动登录态；NEEDS_LOGIN=网络已就绪仍失败
      */
+    /** 异常链里是否是 ServerGuard 的风控暂停（要求验证 / 限流），这类情况不应触发重登。 */
+    private static boolean isServerGuardSuspension(Throwable t) {
+        while (t != null) {
+            String msg = t.getMessage();
+            if (msg != null && (msg.contains("服务端要求验证") || msg.contains("服务端限流"))) {
+                return true;
+            }
+            t = t.getCause();
+        }
+        return false;
+    }
+
     private static AntMemberRpcCall.CheckResult probeLoginState(long checkStartTimestamp)
             throws InterruptedException, ExecutionException {
         AntMemberRpcCall.CheckResult result = runCheckOnce(checkStartTimestamp);
@@ -2445,7 +2734,8 @@ public class ApplicationHook {
 
     /**
      * 轮次等待期间刷新一次通知正文。
-     * <p>轮次等待中这一轮不跑任务，没人调用 trackTaskStart/trackTaskEnd，
+     * <p>轮次等待中这一跳可能不跑任务（没配保持账号或补跑被节流），
+     * 没人调用 trackTaskStart/trackTaskEnd，
      * updateLastExecText 也就不会被触发，通知正文会停在「启动中」。
      * 这里补写「等待执行 + 下次执行」，下次执行用轮次到期时刻（resumeAt）。
      * <p>不在轮次等待中时什么都不做：正常路径由模块任务收尾写「等待执行」。
@@ -2639,6 +2929,10 @@ public class ApplicationHook {
     }
 
     private static void execDelayedHandler(long delayMillis) {
+        if (PerformanceMode.isMinInterval()) {
+            // 所有主任务排期统一收口，覆盖初始化、普通轮次与失败后的下一次执行。
+            delayMillis = PerformanceMode.MIN_MAIN_INTERVAL_MS;
+        }
         // 调度时立即记录下次执行时间，所有任务完成时 updateLastExecText 会一并写入
         try {
             NotificationUtil.setNextExecTime(System.currentTimeMillis() + delayMillis);
@@ -2821,19 +3115,38 @@ public class ApplicationHook {
             + "\"resultCode\":\"RPC_NOT_READY\",\"resultDesc\":\"RPC尚未就绪，已跳过本次请求\","
             + "\"errorMessage\":\"RPC尚未就绪，已跳过本次请求\",\"retryable\":true}";
 
+    /** 桥抛异常时的降级响应: 不向任务线程抛 NPE, 业务侧按普通失败处理(本轮不重试)。 */
+    private static final String RPC_BRIDGE_ERROR_RESPONSE = "{\"success\":false,\"code\":\"RPC_BRIDGE_ERROR\","
+            + "\"resultCode\":\"RPC_BRIDGE_ERROR\",\"resultDesc\":\"RPC桥调用异常，已降级为失败响应\","
+            + "\"errorMessage\":\"RPC桥调用异常，已降级为失败响应\",\"retryable\":false}";
+
     private static String requestStringWithRecovery(String method, String data, String relation,
                                                     int tryCount, int retryInterval) {
+        // 卡顿归因：所有子模块的 RPC 都从这里过，记下当前接口名即可定位到具体请求（关闭时是空方法）
+        JankTrace.rpc(method);
         RpcBridge bridge = rpcBridge;
         if (bridge == null) {
             return RPC_NOT_READY_RESPONSE;
         }
-        String response = bridge.requestString(method, data, relation, tryCount, retryInterval);
+        String response;
+        try {
+            response = bridge.requestString(method, data, relation, tryCount, retryInterval);
+        } catch (Throwable t) {
+            // 桥内部任何异常(含历史 NPE)都降级为结构化失败响应, 绝不让异常穿透到任务线程
+            Log.err(TAG, "RPC请求异常#已降级为失败响应:" + method, t);
+            return RPC_BRIDGE_ERROR_RESPONSE;
+        }
         if (isNetworkUnavailableResponse(response) && recoverNetworkDuringRun(method)) {
             bridge = rpcBridge;
             if (bridge == null) {
                 return RPC_NOT_READY_RESPONSE;
             }
-            response = bridge.requestString(method, data, relation, tryCount, retryInterval);
+            try {
+                response = bridge.requestString(method, data, relation, tryCount, retryInterval);
+            } catch (Throwable t) {
+                Log.err(TAG, "RPC重试异常#已降级为失败响应:" + method, t);
+                return RPC_BRIDGE_ERROR_RESPONSE;
+            }
         }
         if (response == null || response.trim().isEmpty()) {
             return "{\"success\":false,\"code\":\"RPC_EMPTY_RESPONSE\",\"errorMessage\":\"RPC未返回数据\",\"retryable\":true}";
@@ -2842,11 +3155,22 @@ public class ApplicationHook {
     }
 
     private static RpcEntity requestObjectWithRecovery(RpcEntity request, int tryCount, int retryInterval) {
+        // 卡顿归因：批量收取等走对象通道的请求同样记下接口名
+        JankTrace.rpc(request.getRequestMethod());
         RpcBridge bridge = rpcBridge;
         if (bridge == null) {
             return notReadyEntity(request);
         }
-        RpcEntity entity = bridge.requestObject(request, tryCount, retryInterval);
+        RpcEntity entity;
+        try {
+            entity = bridge.requestObject(request, tryCount, retryInterval);
+        } catch (TaskCancelledException t) {
+            // 任务作废属于正常控制流, 原样上抛交给调度层
+            throw t;
+        } catch (Throwable t) {
+            Log.err(TAG, "RPC请求异常#已降级为失败实体:" + request.getRequestMethod(), t);
+            return bridgeErrorEntity(request);
+        }
         if (entity != null && isNetworkUnavailableResponse(entity.getResponseString())
                 && recoverNetworkDuringRun(request.getRequestMethod())) {
             // 使用新实体重试，避免首次失败的 hasError/response 残留污染成功结果。
@@ -2854,8 +3178,15 @@ public class ApplicationHook {
             if (bridge == null) {
                 return notReadyEntity(request);
             }
-            return bridge.requestObject(request.getRequestMethod(), request.getRequestData(),
-                    request.getRequestRelation(), tryCount, retryInterval);
+            try {
+                return bridge.requestObject(request.getRequestMethod(), request.getRequestData(),
+                        request.getRequestRelation(), tryCount, retryInterval);
+            } catch (TaskCancelledException t) {
+                throw t;
+            } catch (Throwable t) {
+                Log.err(TAG, "RPC重试异常#已降级为失败实体:" + request.getRequestMethod(), t);
+                return bridgeErrorEntity(request);
+            }
         }
         return entity;
     }
@@ -2864,6 +3195,14 @@ public class ApplicationHook {
     private static RpcEntity notReadyEntity(RpcEntity request) {
         request.setResponseObject(io.github.daqinshihuang.sesame.util.ServerGuard.parseBody(RPC_NOT_READY_RESPONSE),
                 RPC_NOT_READY_RESPONSE);
+        request.setError();
+        return request;
+    }
+
+    /** 桥调用抛异常时返回的降级失败实体，语义与 notReadyEntity 一致。 */
+    private static RpcEntity bridgeErrorEntity(RpcEntity request) {
+        request.setResponseObject(io.github.daqinshihuang.sesame.util.ServerGuard.parseBody(RPC_BRIDGE_ERROR_RESPONSE),
+                RPC_BRIDGE_ERROR_RESPONSE);
         request.setError();
         return request;
     }
@@ -3082,6 +3421,8 @@ public class ApplicationHook {
                 return CONTROL_MIN_INTERVAL_FOREST_THROTTLE;
             case "pushConfig":
                 return CONTROL_MIN_INTERVAL_PUSH_CONFIG;
+            case "queryUpdateVersion":
+                return 3_000L;
             case "restart":
             case "reloadConfig":
             default:
@@ -3204,6 +3545,11 @@ public class ApplicationHook {
                 // 界面点「刷新账号列表」：让宿主进程重新读取支付宝登录账号并写回公共配置。
                 // 反射调用较重，必须丢到后台线程，不能在广播接收的主线程上跑。
                 AccountSwitchController.requestAccountSyncNow();
+                return null;
+            case "queryUpdateVersion":
+                // 「自定义版本号 → 获取最新版本号」：调支付宝检查更新 RPC 取服务端最新版本号，
+                // 结果走 ACTION_UPDATE_VERSION_REPLY 广播回 App（后台线程，不占广播主线程）
+                queryUpdateVersionAsync();
                 return null;
             case "refreshNotice":
                 /*
@@ -3529,9 +3875,12 @@ public class ApplicationHook {
                         AppConfig.load();
                         if (miniDebugEnabled()) {
                             MiniProgramCaptureHook.install(childLoader, childProcess, ApplicationHook::miniDebugEnabled);
+                            MiniProgramHook.install(childLoader, childProcess);
                             ensureDeferredNetworkHook();
                         } else {
                             MiniProgramCaptureHook.resetWebViewDebugging();
+                            MiniProgramHook.uninstall();
+                            uninstallDeferredNetworkHook();
                         }
                     } catch (Throwable t) {
                         Log.printStackTrace(TAG + " child capture reload", t);
@@ -3553,6 +3902,7 @@ public class ApplicationHook {
                     return;
                 }
                 MiniProgramCaptureHook.install(childLoader, childProcess, ApplicationHook::miniDebugEnabled);
+                MiniProgramHook.install(childLoader, childProcess);
                 ensureDeferredNetworkHook();
             } catch (Throwable t) {
                 Log.printStackTrace(TAG + "#延迟安装子进程抓包 Hook", t);
@@ -3573,10 +3923,31 @@ public class ApplicationHook {
     }
 
     private static boolean deferredNetworkHookInstalled = false;
+    /** loadClass 监听的两条 Unhook：抓包会话结束后必须卸载，否则宿主每次类加载都要过一遍 hook */
+    private static final java.util.List<XC_MethodHook.Unhook> deferredLoadClassUnhooks = new java.util.ArrayList<>();
 
-    /** 仅在抓包开启时监听延迟加载的目标类，避免关闭状态下拖慢宿主每一次类加载。 */
+    /**
+     * 是否处于「小程序抓包会话」：小程序抓包总开关 + 手动会话同时开启。
+     * <p>PC「抓包记录」只需记录 RPC/MTOP，不该让普通 H5 页面（蚂蚁森林等）也背上
+     * 全进程 loadClass 监听这种热路径开销，所以类加载监听只认这个会话。
+     */
+    static boolean miniCaptureSession() {
+        try {
+            return io.github.daqinshihuang.sesame.ui.settings.CapturePolicy.session(
+                    Boolean.TRUE.equals(AppConfig.INSTANCE.getGameAutoCapture()),
+                    Boolean.TRUE.equals(AppConfig.INSTANCE.getGameCaptureActive()));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** 仅在抓包会话内监听延迟加载的目标类；非会话状态会顺手卸载已挂的监听。 */
     private static synchronized void ensureDeferredNetworkHook() {
-        if (deferredNetworkHookInstalled || !miniDebugEnabled()) {
+        if (!miniCaptureSession()) {
+            uninstallDeferredNetworkHookLocked();
+            return;
+        }
+        if (deferredNetworkHookInstalled) {
             return;
         }
         deferredNetworkHookInstalled = true;
@@ -3590,11 +3961,32 @@ public class ApplicationHook {
                     }
                 }
             };
-            XposedBridge.hookAllMethods(ClassLoader.class, "loadClass", callback);
-            XposedBridge.hookAllMethods(BaseDexClassLoader.class, "loadClass", callback);
+            deferredLoadClassUnhooks.addAll(
+                    XposedBridge.hookAllMethods(ClassLoader.class, "loadClass", callback));
+            deferredLoadClassUnhooks.addAll(
+                    XposedBridge.hookAllMethods(BaseDexClassLoader.class, "loadClass", callback));
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);
         }
+    }
+
+    /** 抓包关闭/会话结束时卸载 loadClass 监听（未安装时是空操作） */
+    private static synchronized void uninstallDeferredNetworkHook() {
+        uninstallDeferredNetworkHookLocked();
+    }
+
+    private static void uninstallDeferredNetworkHookLocked() {
+        if (!deferredNetworkHookInstalled && deferredLoadClassUnhooks.isEmpty()) {
+            return;
+        }
+        for (XC_MethodHook.Unhook unhook : deferredLoadClassUnhooks) {
+            try {
+                unhook.unhook();
+            } catch (Throwable ignored) {
+            }
+        }
+        deferredLoadClassUnhooks.clear();
+        deferredNetworkHookInstalled = false;
     }
 
     /** 把逗号分隔的模块 code 列表拆成数组 */
@@ -3615,6 +4007,8 @@ public class ApplicationHook {
     private static void reloadAppConfig() {
         try {
             AppConfig.load();
+            // 卡顿归因跟随开关实时启停，改完设置立刻生效，不必重启支付宝
+            JankTrace.sync(null);
             // 启动时若关着自动更新，运行中重新开启也要能补装轻量监听，不必再重启支付宝
             if (CredentialCapture.isEnabled()) {
                 CredentialCapture.install(classLoader);
@@ -3632,10 +4026,14 @@ public class ApplicationHook {
             }
             if (miniDebugEnabled()) {
                 MiniProgramCaptureHook.install(classLoader, processName, ApplicationHook::miniDebugEnabled);
+                MiniProgramHook.install(classLoader, processName);
+                // 内部按「抓包会话」判断：只开了 PC 抓包记录时会顺手卸载类加载监听
                 ensureDeferredNetworkHook();
             } else {
                 // Hook 保留但回调实时读开关；停止后立即断记并关闭 WebView 调试。
                 MiniProgramCaptureHook.resetWebViewDebugging();
+                MiniProgramHook.uninstall();
+                uninstallDeferredNetworkHook();
             }
             // 令牌副本跟随抓包开关：关掉调试就立刻删副本，不留到进程重启
             if (!Boolean.TRUE.equals(AppConfig.INSTANCE.getEnableDebugLog())) {
@@ -3706,8 +4104,10 @@ public class ApplicationHook {
     private static volatile int bootStormCount;
 
     /**
-     * 每个进程只统计一次：把本次启动时间追加到 {@code boot_starts.txt}，
-     * 并只保留窗口内的记录。判定结果用于跳过一轮自动执行与保活唤醒，打断「越重启越忙」的循环。
+     * 每个进程只统计一次：把本次启动时间与 pid 追加到 {@code boot_starts.txt}，
+     * 并只保留窗口内、且 pid 与当前进程相同的记录——宿主多进程冷启动时各进程会各写一条，
+     * 不去重就会被误判成启动风暴，导致每轮都跳过执行。
+     * 判定结果用于跳过一轮自动执行与保活唤醒，打断「越重启越忙」的循环。
      */
     private static void checkBootStormOnce() {
         if (bootStormChecked) {
@@ -3717,6 +4117,13 @@ public class ApplicationHook {
         try {
             java.io.File file = new java.io.File(FileUtil.MAIN_DIRECTORY_FILE, "boot_starts.txt");
             long now = System.currentTimeMillis();
+            /*
+             * 按进程分开计数：宿主是典型的多进程应用（主进程、工具进程、push 进程各一份），
+             * 原先只记时间戳、冷启动一次就写 3~4 条，直接被判成「3 分钟内启动 3 次」的启动风暴，
+             * 于是每一轮都跳过自动执行 —— 表现就是「明明开着，却不偷能量、不做阅读、庄园不干活」。
+             * 现在每条记录带上自己的 pid，只统计同一进程的启动次数，多进程不再互相累加。
+             */
+            int selfPid = android.os.Process.myPid();
             java.util.List<Long> stamps = new java.util.ArrayList<>();
             if (file.exists()) {
                 String text = FileUtil.readFromFile(file);
@@ -3726,9 +4133,15 @@ public class ApplicationHook {
                         if (trimmed.isEmpty()) {
                             continue;
                         }
+                        int sep = trimmed.indexOf('#');
+                        if (sep <= 0) {
+                            // 旧格式（无 pid）无法归因到进程，直接丢弃，不参与判定
+                            continue;
+                        }
                         try {
-                            long stamp = Long.parseLong(trimmed);
-                            if (now - stamp <= BOOT_STORM_WINDOW_MS) {
+                            long stamp = Long.parseLong(trimmed.substring(0, sep));
+                            int recordPid = Integer.parseInt(trimmed.substring(sep + 1));
+                            if (recordPid == selfPid && now - stamp <= BOOT_STORM_WINDOW_MS) {
                                 stamps.add(stamp);
                             }
                         } catch (NumberFormatException ignored) {
@@ -3740,7 +4153,7 @@ public class ApplicationHook {
             stamps.add(now);
             StringBuilder builder = new StringBuilder();
             for (Long stamp : stamps) {
-                builder.append(stamp).append('\n');
+                builder.append(stamp).append('#').append(selfPid).append('\n');
             }
             if (!WriteResultPolicy.isSaved(FileUtil.write2File(builder.toString(), file))) {
                 Log.err(TAG, WriteResultPolicy.failedText("启动风暴记录"));
@@ -3838,6 +4251,334 @@ public class ApplicationHook {
      * 激活/探活的统一回包：定向到模块包 + 带令牌，App 侧据此确认这是宿主发的而不是第三方伪造的。
      * <p>静态是因为现代框架的模块加载早于 Service.onCreate，那时还拿不到当前实例上的 {@code context}。
      */
+
+    // ===== 自定义版本号：获取支付宝「检查更新」最新版本（RPC + 版本码来自 APK manifest）=====
+
+    private static void queryUpdateVersionAsync() {
+        new Thread(() -> {
+            try {
+                String curVersion = alipayVersion == null ? "" : String.valueOf(alipayVersion);
+                org.json.JSONObject item = new org.json.JSONObject();
+                item.put("scene", "manual");
+                item.put("productId", "ALIPAY_ANDROID");
+                item.put("productVersion", curVersion);
+                item.put("osType", "android");
+                item.put("netType", "WIFI");
+                item.put("clientPostion", "");
+                // 官方 buildClientUpgradeReq 还会带这几个：did/clientId/channel。
+                // 服务端会按 productId+productVersion+channel 判渠道/灰度，缺 channel 时直接回 201
+                // （无更新数据）→ newestVersion 为空（分身 999 就是这样取不到）。
+                StringBuilder extraLog = new StringBuilder();
+                try {
+                    Object devInfo = hostSingleton("com.alipay.berserker.util.DeviceInfo");
+                    String did = devInfo == null ? null : invokeGetter(devInfo, "getmDid");
+                    if (did != null && !did.isEmpty()) {
+                        item.put("did", did);
+                        extraLog.append(" didLen=").append(did.length());
+                    } else {
+                        extraLog.append(" did=NONE");
+                    }
+                } catch (Throwable ignored) {
+                }
+                try {
+                    Object appInfo = hostSingleton("com.alipay.berserker.util.AppInfo");
+                    String ch = appInfo == null ? null : invokeGetter(appInfo, "getmChannels");
+                    if (ch != null && !ch.isEmpty()) {
+                        item.put("channel", ch);
+                        extraLog.append(" channel=").append(ch);
+                    } else {
+                        extraLog.append(" channel=NONE");
+                    }
+                } catch (Throwable ignored) {
+                }
+                Log.i(TAG, "queryUpdateVersion req extra:" + extraLog);
+                try {
+                    item.put("mobileBrand", android.os.Build.BRAND == null ? "" : android.os.Build.BRAND);
+                    item.put("mobileModel", android.os.Build.MODEL == null ? "" : android.os.Build.MODEL);
+                    item.put("osVersion", android.os.Build.VERSION.RELEASE == null ? "" : android.os.Build.VERSION.RELEASE);
+                } catch (Throwable ignored) {
+                }
+                org.json.JSONObject ext = new org.json.JSONObject();
+                try {
+                    String[] abis = android.os.Build.SUPPORTED_ABIS;
+                    if (abis != null && abis.length > 0) {
+                        ext.put("runtimeAbi", abis[0]);
+                        org.json.JSONArray arr = new org.json.JSONArray();
+                        for (String abi : abis) {
+                            arr.put(abi);
+                        }
+                        ext.put("supportedAbis", arr);
+                    }
+                    ext.put("osBrand", android.os.Build.BRAND == null ? "" : android.os.Build.BRAND);
+                    ext.put("manufacturer", android.os.Build.MANUFACTURER == null ? "" : android.os.Build.MANUFACTURER);
+                } catch (Throwable ignored) {
+                }
+                item.put("extInfos", ext);
+                String requestData = "[" + item + "]";
+
+                String newest = "";
+                String upgradeVersion = "";
+                String downloadURL = "";
+                String resultStatus = "";
+                String raw = "";
+                try {
+                    raw = requestString("alipay.client.updateVersion", requestData);
+                    if (raw == null) {
+                        raw = "";
+                    }
+                    org.json.JSONObject jo = new org.json.JSONObject(raw);
+                    newest = jo.optString("newestVersion", "");
+                    upgradeVersion = jo.optString("upgradeVersion", "");
+                    downloadURL = jo.optString("downloadURL", "");
+                    resultStatus = jo.optString("resultStatus", "");
+                    // 有的响应把业务体嵌在 data / resultData 里
+                    if (newest.isEmpty()) {
+                        org.json.JSONObject inner = jo.optJSONObject("data");
+                        if (inner == null) {
+                            inner = jo.optJSONObject("resultData");
+                        }
+                        if (inner != null) {
+                            newest = inner.optString("newestVersion", "");
+                            if (upgradeVersion.isEmpty()) {
+                                upgradeVersion = inner.optString("upgradeVersion", "");
+                            }
+                            if (downloadURL.isEmpty()) {
+                                downloadURL = inner.optString("downloadURL", "");
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    Log.err(TAG, "queryUpdateVersion parse err:", t);
+                }
+                if (newest.isEmpty()) {
+                    newest = upgradeVersion;
+                }
+                if (newest.isEmpty()) {
+                    newest = readUpgradeVersionFromPrefs();
+                }
+                // 先回一包 VN（秒回）：读 VC 要走几次 HTTPS Range，网络挤时可能十几秒，
+                // 不该让 UI 一直停在「正在查询…」；VC 读完再补一包 phase=all。
+                sendUpdateVersionReply(newest, upgradeVersion, resultStatus, downloadURL, curVersion, 0L, "vn");
+                // versionCode：updateVersion 响应里没有这个字段（ClientUpgradeRes 只有 newestVersion 等）。
+                // 新版 APK 的 AndroidManifest 里有，而下载链接支持 Range → 只取几百 KB 读 versionCode。
+                long newestCode = 0L;
+                // 响应里没给 downloadURL 时（例如 status=201 已是最新），依次找：
+                // 1) 我们 UpdateDownloadHook 拦下来的下载地址（检测更新/点更新时记录，存在共享目录）
+                // 2) 支付宝进程内存里的最近一次检查结果（UpdateUtils.getUpdateRes）
+                // 3) 支付宝磁盘升级缓存（antsp/ALU_REVISIT_UPGRADE）
+                String url = downloadURL;
+                if (url.isEmpty()) {
+                    url = UpdateDownloadHook.readUrlCache();
+                }
+                if (url.isEmpty()) {
+                    url = readDownloadUrlFromMemory();
+                }
+                if (url.isEmpty() && !newest.isEmpty()) {
+                    url = findUpgradeDownloadUrl(newest);
+                }
+                if (!url.isEmpty()) {
+                    try {
+                        newestCode = io.github.daqinshihuang.sesame.hook.ApkManifestReader.readVersionCode(url);
+                    } catch (Throwable t) {
+                        Log.err(TAG, "readVersionCode via manifest err:", t);
+                    }
+                }
+                Log.record("查最新版本: newest=" + newest + " code=" + newestCode + " upgrade=" + upgradeVersion
+                        + " status=" + resultStatus + " cur=" + curVersion);
+                sendUpdateVersionReply(newest, upgradeVersion, resultStatus, downloadURL, curVersion, newestCode, "all");
+            } catch (Throwable t) {
+                Log.err(TAG, "queryUpdateVersion err:", t);
+                sendUpdateVersionReply("", "", "", "", "", 0L);
+            }
+        }, "Sesame-QueryUpdateVersion").start();
+    }
+
+    private static String readUpgradeVersionFromPrefs() {
+        try {
+            if (context == null) {
+                return "";
+            }
+            android.content.SharedPreferences sp = context.getSharedPreferences(
+                    "com.alipay.android.phone.wallet.accountauth", Context.MODE_PRIVATE);
+            String target = sp.getString("upgrade_target_version", "");
+            if (target != null && !target.isEmpty()) {
+                return target;
+            }
+            String concrete = sp.getString("upgrade_concrete_version", "");
+            return concrete == null ? "" : concrete;
+        } catch (Throwable t) {
+            Log.err(TAG, "readUpgradeVersionFromPrefs err:", t);
+            return "";
+        }
+    }
+
+    private static Object hostSingleton(String className) {
+        Class<?> c = loadHostClass(className);
+        if (c == null) {
+            Log.i(TAG, "hostSingleton: 类找不到 " + className);
+            return null;
+        }
+        try {
+            java.lang.reflect.Method create = null;
+            try {
+                create = c.getMethod("createInstance", Context.class);
+            } catch (Throwable ignored) {
+            }
+            if (create != null && context != null) {
+                try {
+                    Object v = create.invoke(null, context);
+                    if (v != null) {
+                        return v;
+                    }
+                } catch (Throwable t) {
+                    Log.i(TAG, "hostSingleton createInstance fail " + className + " cause=" + causeOf(t));
+                }
+            }
+            Object v = c.getMethod("getInstance").invoke(null);
+            return v;
+        } catch (Throwable t) {
+            Log.i(TAG, "hostSingleton fail " + className + " cause=" + causeOf(t));
+            return null;
+        }
+    }
+
+    private static String readDownloadUrlFromMemory() {
+        try {
+            Class<?> c = loadHostClass("com.alipay.mobile.about.service.UpdateUtils");
+            if (c == null) {
+                Log.i(TAG, "readDownloadUrlFromMemory: 找不到 UpdateUtils");
+                return "";
+            }
+            Object res = c.getMethod("getUpdateRes").invoke(null);
+            if (res == null) {
+                Log.i(TAG, "readDownloadUrlFromMemory: getUpdateRes()=null");
+                return "";
+            }
+            String url = invokeGetter(res, "getDownloadURL");
+            if (url == null || url.isEmpty()) {
+                // 有的字段是直接字段而非 getter：退回反射取字段
+                url = readStringField(res, "downloadURL");
+            }
+            Log.i(TAG, "readDownloadUrlFromMemory: " + (url == null || url.isEmpty() ? "无 downloadURL" : "取到 downloadURL"));
+            return url == null ? "" : url;
+        } catch (Throwable t) {
+            Log.i(TAG, "readDownloadUrlFromMemory fail cause=" + causeOf(t));
+            return "";
+        }
+    }
+
+    private static Class<?> loadHostClass(String className) {
+        try {
+            // 必须用宿主的 classLoader 载入：Class.forName(className) 走的是模块自己的
+            // PathClassLoader，找不到支付宝里的类（第一次就是这么空的 did/channel）
+            ClassLoader cl = classLoader != null ? classLoader : ClassLoader.getSystemClassLoader();
+            return cl.loadClass(className);
+        } catch (Throwable e) {
+            try {
+                return Class.forName(className);
+            } catch (Throwable e2) {
+                return null;
+            }
+        }
+    }
+
+    private static String causeOf(Throwable t) {
+        Throwable c = t;
+        int depth = 0;
+        while (c.getCause() != null && depth < 5) {
+            c = c.getCause();
+            depth++;
+        }
+        return c.getClass().getSimpleName() + ": " + c.getMessage();
+    }
+
+    private static String invokeGetter(Object target, String method) {
+        try {
+            java.lang.reflect.Method m = target.getClass().getMethod(method);
+            Object v = m.invoke(target);
+            return v == null ? null : String.valueOf(v);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static String readStringField(Object obj, String name) {
+        try {
+            java.lang.reflect.Field f = obj.getClass().getField(name);
+            Object v = f.get(obj);
+            return v == null ? null : String.valueOf(v);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static void sendUpdateVersionReply(String newest, String upgradeVersion,
+                                              String resultStatus, String downloadURL, String curVersion,
+                                              long newestCode) {
+        sendUpdateVersionReply(newest, upgradeVersion, resultStatus, downloadURL, curVersion, newestCode, "all");
+    }
+
+    private static void sendUpdateVersionReply(String newest, String upgradeVersion,
+                                              String resultStatus, String downloadURL, String curVersion,
+                                              long newestCode, String phase) {
+        try {
+            Context ctx = context;
+            if (ctx == null) {
+                Log.record("版本查询回包未发送#context 为空");
+                return;
+            }
+            if (httpToken == null) {
+                resolveHttpToken();
+            }
+            String token = httpToken;
+            if (token == null || token.isEmpty()) {
+                Log.record("版本查询回包未发送#令牌不可用");
+                return;
+            }
+            Intent reply = new Intent(ACTION_UPDATE_VERSION_REPLY);
+            reply.setPackage(MODULE_PACKAGE_NAME);
+            reply.putExtra("token", token);
+            reply.putExtra("newestVersion", newest == null ? "" : newest);
+            reply.putExtra("upgradeVersion", upgradeVersion == null ? "" : upgradeVersion);
+            reply.putExtra("resultStatus", resultStatus == null ? "" : resultStatus);
+            reply.putExtra("downloadURL", downloadURL == null ? "" : downloadURL);
+            reply.putExtra("currentVersion", curVersion == null ? "" : curVersion);
+            reply.putExtra("newestVersionCode", newestCode);
+            reply.putExtra("phase", phase == null ? "all" : phase);
+            ctx.sendBroadcast(reply);
+        } catch (Throwable th) {
+            Log.err(TAG, "sendUpdateVersionReply err:", th);
+        }
+    }
+
+    private static String findUpgradeDownloadUrl(String version) {
+        try {
+            Context ctx = context;
+            if (ctx == null || version == null || version.isEmpty()) {
+                return "";
+            }
+            java.io.File f = new java.io.File(new java.io.File(ctx.getFilesDir(), "antsp"), "ALU_REVISIT_UPGRADE");
+            if (!f.exists() || f.length() <= 0 || f.length() > 1024 * 1024) {
+                Log.i(TAG, "findUpgradeDownloadUrl: 缓存文件不存在或过大 " + (f == null ? "" : f.length()));
+                return "";
+            }
+            byte[] data = java.nio.file.Files.readAllBytes(f.toPath());
+            String text = new String(data, java.nio.charset.StandardCharsets.ISO_8859_1);
+            java.util.regex.Pattern p = java.util.regex.Pattern.compile(
+                    "\"upgradeVersion\":\"" + java.util.regex.Pattern.quote(version)
+                            + "\",\"downloadURL\":\"([^\"]+)\"");
+            java.util.regex.Matcher m = p.matcher(text);
+            if (m.find()) {
+                String url = m.group(1).replace("\\/", "/");
+                return url;
+            }
+            return "";
+        } catch (Throwable t) {
+            Log.err(TAG, "findUpgradeDownloadUrl err:", t);
+            return "";
+        }
+    }
+
     private static void sendStatusBroadcast(Context ctx) {
         if (ctx == null) {
             return;
@@ -4085,16 +4826,25 @@ public class ApplicationHook {
             return;
         }
         handler.post(() -> {
-            if (reLoginCount.get() < 5) {
-                execDelayedHandler(reLoginCount.getAndIncrement() * 5000L);
-            } else {
-                execDelayedHandler(Math.max(BaseModel.getCheckInterval().getValue(), 180_000));
-            }
+            int attempt = reLoginCount.getAndIncrement();
+            execDelayedHandler(io.github.daqinshihuang.sesame.util.LoginRecoveryPolicy.retryDelayMillis(attempt));
             Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setClassName(ClassUtil.PACKAGE_NAME, ClassUtil.CURRENT_USING_ACTIVITY);
             intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             offline = true;
-            ctx.startActivity(intent);
+            try {
+                ctx.startActivity(intent);
+            } catch (Throwable t) {
+                Log.i(TAG, "拉起登录页失败，改用通知引导：" + t);
+            }
+            // Android 10+ 后台启动 Activity 常被拦截：连续两次判定需登录后补发可点击通知兜底
+            if (io.github.daqinshihuang.sesame.util.LoginRecoveryPolicy.shouldNotify(attempt + 1)) {
+                io.github.daqinshihuang.sesame.util.NotificationUtil.notifyAlert(
+                        "relogin", 9903,
+                        io.github.daqinshihuang.sesame.util.LoginRecoveryPolicy.ALERT_TITLE,
+                        io.github.daqinshihuang.sesame.util.LoginRecoveryPolicy.ALERT_BODY,
+                        intent);
+            }
         });
     }
 
@@ -4168,6 +4918,10 @@ public class ApplicationHook {
                     // 探活不会挤掉动作，动作之间也互不影响
                     if (controlRateLimited(op)) {
                         Log.record("受控通道触发过于频繁，已忽略#" + op);
+                        // queryUpdateVersion 被频控时也要回包，否则 App 一直停在「正在查询…」
+                        if ("queryUpdateVersion".equals(op)) {
+                            sendUpdateVersionReply("", "", "rate_limited", "", "", 0L, "vn");
+                        }
                         return;
                     }
                     if ("pushConfig".equals(op) && isOrderedBroadcast() && !intent.getBooleanExtra("exec", false)) {

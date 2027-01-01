@@ -21,6 +21,7 @@ import java.util.concurrent.TimeoutException;
 
 import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.hook.AuthCodeHelper;
+import io.github.daqinshihuang.sesame.model.base.TaskRateLimiter;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.Status;
 import io.github.daqinshihuang.sesame.util.TimeUtil;
@@ -174,8 +175,14 @@ public final class ReadForestTask {
                 } else {
                     Boolean bookResult = autoReadBook(bookId, bookName, token, context, finishedBooks, roundStart);
                     if (Boolean.TRUE.equals(bookResult)) {
-                        Status.flagToday(DONE_FLAG, UserIdMap.getCurrentUid());
-                        Log.forest(TAG + "今日能量已满，本次共获得能量" + totalEnergy + "g");
+                        if (totalEnergy > 0) {
+                            Status.flagToday(DONE_FLAG, UserIdMap.getCurrentUid());
+                            Log.forest(TAG + "今日能量已满，本次共获得能量" + totalEnergy + "g");
+                        } else {
+                            // 一次都没读到能量就判满额，多半是进度接口与书城状态不同步（换号/刚满额/风控降级）。
+                            // 不能写当日完成标记，否则这一天都不会再进阅读，表现为「无纸阅读不产能量」。
+                            Log.forest(TAG + "进度显示今日已满额但本次未获得能量，不锁当日完成，下轮再试");
+                        }
                         return;
                     } else if (Boolean.FALSE.equals(bookResult)) {
                         logSummary("检测到当前无法获得阅读能量，终止任务流程");
@@ -565,10 +572,14 @@ public final class ReadForestTask {
             if (ForestRequestGate.isStopped()) {
                 break;
             }
+            // 失败退避：上次超时后按 2s 起翻倍放慢，成功后复位；首次调用零等待
+            TaskRateLimiter.await("Forest.readEnergy", 1000L);
             try {
                 response = ReadForestRpcCall.checkEnergy(token, VERSION, bookId, chapterId);
+                TaskRateLimiter.reportSuccess("Forest.readEnergy");
                 break;
             } catch (java.net.SocketTimeoutException e) {
+                TaskRateLimiter.reportFailure("Forest.readEnergy", 1000L);
                 ForestRequestGate.pause(1000);
             }
         }

@@ -122,7 +122,7 @@ fun ThemeScreen(activity: MiuixThemeActivity) {
 
     val activeId = ThemePrefs.themeId
     val installedThemes = ThemePrefs.installedThemes
-    val dark = LocalHostThemeStyle.current?.dark ?: (MiuixTheme.colorScheme.surface.luminance() < 0.35f)
+    val dark = LocalHostThemeStyle.current?.dark ?: glassContentDark(MiuixTheme.colorScheme.surface.luminance() < 0.35f)
 
     var settingsThemeId by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -271,7 +271,7 @@ fun ThemeScreen(activity: MiuixThemeActivity) {
 
     Scaffold(
         topBar = { LogTopBar(title = "主题", onBack = { activity.finish() }) },
-        containerColor = if (LocalHostThemeStyle.current != null) Color.Transparent else MiuixTheme.colorScheme.surface
+        containerColor = glassPageContainerColor()
     ) { padding ->
         Column(
             Modifier
@@ -477,18 +477,68 @@ private fun ThemePreviewDialog(theme: ThemePackage, dark: Boolean, onDismiss: ()
     }
 }
 
-/** 某个主题自己的设置页：字体大小 + 该主题声明的设置项（按主题独立保存） */
+/** 主题设置里的开关项：一行一个，改动即时落盘 */
+@Composable
+private fun ThemeBooleanSettingRow(theme: ThemePackage, def: ThemeSettingDefinition) {
+    val context = LocalContext.current
+    val checked = ThemePrefs.settingValueFor(theme, def.key) == "true"
+    val summary = if (def.binding == BINDING_MONET && !LiquidGlass.monetSupported) {
+        "当前系统低于 Android 12，不支持动态取色"
+    } else {
+        def.summary
+    }
+    BooleanSwitch(
+        title = def.title,
+        checked = checked,
+        summary = summary.ifBlank { null }
+    ) { checkedValue ->
+        ThemePrefs.setSettingFor(context, theme, def.key, checkedValue.toString())
+    }
+}
+
+/** 主题设置里的选择项：摘要带当前选项与降级提示 */
+@Composable
+private fun ThemeChoiceSettingRow(
+    theme: ThemePackage,
+    def: ThemeSettingDefinition,
+    isActive: Boolean,
+    onClick: () -> Unit
+) {
+    val current = ThemePrefs.settingValueFor(theme, def.key)
+    val option = def.options.firstOrNull { it.value == current } ?: def.options.firstOrNull()
+    val baseSummary = if (option != null) {
+        listOf(option.label, option.summary).filter { it.isNotBlank() }.joinToString("：")
+    } else {
+        def.summary
+    }
+    val summary = when {
+        def.binding == BINDING_GLASS_LEVEL && isActive &&
+            LiquidGlass.level == GlassLevel.ENHANCED && LiquidGlass.effectiveLevel != LiquidGlass.level ->
+            LiquidGlassPolicy.fallbackHint(LiquidGlass.supported, LiquidGlass.backdropSampling)
+        def.binding == BINDING_GLASS_REFRACTION && isActive && !LiquidGlass.supported ->
+            "当前设备不支持背景模糊，玻璃强度已降级不生效"
+        else -> baseSummary
+    }
+    ArrowPreference(
+        title = def.title,
+        summary = summary.ifBlank { def.summary },
+        onClick = onClick
+    )
+}
+
+/** 某个主题自己的设置页：字体大小 + 该主题声明的设置项（按主题独立保存），按组拆成多张小卡 */
 @Composable
 private fun ThemeSettingsScreen(
     theme: ThemePackage,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
-    val dark = LocalHostThemeStyle.current?.dark ?: (MiuixTheme.colorScheme.surface.luminance() < 0.35f)
+    val dark = LocalHostThemeStyle.current?.dark ?: glassContentDark(MiuixTheme.colorScheme.surface.luminance() < 0.35f)
     val isActive = ThemePrefs.activeTheme.prefId == theme.prefId
     val currentFontPercent = ThemePrefs.fontPercentFor(theme)
     val currentUiPercent = ThemePrefs.uiPercentFor(theme)
     val definitions = theme.effectiveSettings()
+    LaunchedEffect(context) { LiquidGlass.ensureLoaded(context) }
 
     var pendingReset by remember { mutableStateOf(false) }
     var showFontDialog by remember { mutableStateOf(false) }
@@ -499,6 +549,13 @@ private fun ThemeSettingsScreen(
     var showUiDialog by remember { mutableStateOf(false) }
     var uiSlider by remember { mutableFloatStateOf(currentUiPercent.toFloat()) }
     var uiText by remember { mutableStateOf(currentUiPercent.toString()) }
+    // 玻璃不透明度 / 卡片圆角：全局外观参数，所有主题共用同一份
+    var showGlassOpacityDialog by remember { mutableStateOf(false) }
+    var glassOpacitySlider by remember { mutableFloatStateOf(LiquidGlass.glassOpacityPercent.toFloat()) }
+    var glassOpacityText by remember { mutableStateOf(LiquidGlass.glassOpacityPercent.toString()) }
+    var showCornerDialog by remember { mutableStateOf(false) }
+    var cornerSlider by remember { mutableFloatStateOf(LiquidGlass.cardCornerDp.toFloat()) }
+    var cornerText by remember { mutableStateOf(LiquidGlass.cardCornerDp.toString()) }
     var choiceDialog by remember { mutableStateOf<ThemeSettingDefinition?>(null) }
 
     fun openFontDialog(section: String? = null) {
@@ -511,7 +568,7 @@ private fun ThemeSettingsScreen(
 
     Scaffold(
         topBar = { LogTopBar(title = "${theme.name} · 设置", onBack = onBack) },
-        containerColor = if (LocalHostThemeStyle.current != null) Color.Transparent else MiuixTheme.colorScheme.surface
+        containerColor = glassPageContainerColor()
     ) { padding ->
         Column(
             Modifier
@@ -565,7 +622,7 @@ private fun ThemeSettingsScreen(
             }
 
             Spacer(Modifier.height(12.dp))
-            SmallTitle(text = "主题设置")
+            SmallTitle(text = "字体与缩放")
             CardColumn {
                 if (theme.fontSettingsStyle == FONT_SETTINGS_STYLE_COMBINED) {
                     ArrowPreference(
@@ -598,49 +655,56 @@ private fun ThemeSettingsScreen(
                         showUiDialog = true
                     }
                 )
-                definitions.forEach { def ->
-                    when (def.type) {
-                        ThemeSettingType.BOOLEAN -> {
-                            val checked = ThemePrefs.settingValueFor(theme, def.key) == "true"
-                            val summary = if (def.binding == BINDING_MONET && !LiquidGlass.monetSupported) {
-                                "当前系统低于 Android 12，不支持动态取色"
-                            } else {
-                                def.summary
-                            }
-                            BooleanSwitch(
-                                title = def.title,
-                                checked = checked,
-                                summary = summary.ifBlank { null }
-                            ) { checkedValue ->
-                                ThemePrefs.setSettingFor(context, theme, def.key, checkedValue.toString())
-                            }
-                        }
-                        ThemeSettingType.CHOICE -> {
-                            val current = ThemePrefs.settingValueFor(theme, def.key)
-                            val option = def.options.firstOrNull { it.value == current } ?: def.options.firstOrNull()
-                            val baseSummary = if (option != null) {
-                                listOf(option.label, option.summary).filter { it.isNotBlank() }.joinToString("：")
-                            } else {
-                                def.summary
-                            }
-                            val summary = when {
-                                def.binding == BINDING_GLASS_LEVEL && isActive &&
-                                    LiquidGlass.level == GlassLevel.ENHANCED && LiquidGlass.effectiveLevel != LiquidGlass.level ->
-                                    LiquidGlassPolicy.fallbackHint(LiquidGlass.supported, LiquidGlass.backdropSampling)
-                                def.binding == BINDING_GLASS_REFRACTION && isActive && !LiquidGlass.supported ->
-                                    "当前设备不支持背景模糊，玻璃强度已降级不生效"
-                                else -> baseSummary
-                            }
-                            ArrowPreference(
-                                title = def.title,
-                                summary = summary.ifBlank { def.summary },
+            }
+
+            // 悬浮底栏、动态取色、背景色与玻璃强度同属外观，按主题声明顺序放在一张卡。
+            val appearanceSettings = definitions.filter {
+                it.type == ThemeSettingType.BOOLEAN || it.type == ThemeSettingType.CHOICE
+            }
+            if (appearanceSettings.isNotEmpty()) {
+                Spacer(Modifier.height(12.dp))
+                SmallTitle(text = "外观与玻璃")
+                CardColumn {
+                    appearanceSettings.forEach { def ->
+                        when (def.type) {
+                            ThemeSettingType.BOOLEAN -> ThemeBooleanSettingRow(theme = theme, def = def)
+                            ThemeSettingType.CHOICE -> ThemeChoiceSettingRow(
+                                theme = theme,
+                                def = def,
+                                isActive = isActive,
                                 onClick = { choiceDialog = def }
                             )
+                            else -> Unit
                         }
                     }
                 }
             }
-            Spacer(Modifier.height(10.dp))
+
+            Spacer(Modifier.height(12.dp))
+            SmallTitle(text = "玻璃与卡片")
+            CardColumn {
+                ArrowPreference(
+                    title = "玻璃不透明度",
+                    summary = "${LiquidGlass.glassOpacityPercent}%（0% 只留描边，100% 为默认观感；所有主题共用）",
+                    onClick = {
+                        glassOpacityText = LiquidGlass.glassOpacityPercent.toString()
+                        glassOpacitySlider = LiquidGlass.glassOpacityPercent.toFloat()
+                        showGlassOpacityDialog = true
+                    }
+                )
+                ArrowPreference(
+                    title = "卡片圆角",
+                    summary = "${LiquidGlass.cardCornerDp} dp（0 为直角，50 最圆润；所有主题共用）",
+                    onClick = {
+                        cornerText = LiquidGlass.cardCornerDp.toString()
+                        cornerSlider = LiquidGlass.cardCornerDp.toFloat()
+                        showCornerDialog = true
+                    }
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
+            SmallTitle(text = "重置")
             CardColumn {
                 ArrowPreference(
                     title = "恢复默认设置",
@@ -765,6 +829,178 @@ private fun ThemeSettingsScreen(
                                 THEME_UI_PERCENT_MAX
                             )?.let { ToastUtil.show(context, it) }
                             showUiDialog = false
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showGlassOpacityDialog) {
+        DialogBox(onDismiss = { showGlassOpacityDialog = false }) {
+            Text(
+                text = "玻璃不透明度",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                color = MiuixTheme.colorScheme.onBackground
+            )
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                SliderPreference(
+                    title = "不透明度",
+                    summary = "控制卡片、大卡与底栏玻璃的填充浓度（全局生效）",
+                    value = glassOpacitySlider,
+                    valueRange = LiquidGlass.GLASS_OPACITY_MIN.toFloat()..LiquidGlass.GLASS_OPACITY_MAX.toFloat(),
+                    valueText = "${glassOpacitySlider.roundToInt()}%",
+                    onClick = {},
+                    onValueChange = { value ->
+                        val rounded = value.roundToInt().toFloat()
+                        glassOpacitySlider = rounded
+                        glassOpacityText = rounded.toInt().toString()
+                    },
+                    onValueChangeFinished = {}
+                )
+                Spacer(Modifier.height(10.dp))
+                top.yukonga.miuix.kmp.basic.TextField(
+                    value = glassOpacityText,
+                    onValueChange = { input ->
+                        val filtered = PercentInputPolicy.filter(input)
+                        glassOpacityText = filtered
+                        glassOpacitySlider = PercentInputPolicy.resolve(
+                            filtered,
+                            glassOpacitySlider.roundToInt(),
+                            LiquidGlass.GLASS_OPACITY_MIN,
+                            LiquidGlass.GLASS_OPACITY_MAX
+                        ).toFloat()
+                    },
+                    label = "手动输入百分比（${LiquidGlass.GLASS_OPACITY_MIN}–${LiquidGlass.GLASS_OPACITY_MAX}）",
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                PercentInputPolicy.hint(
+                    glassOpacityText,
+                    LiquidGlass.GLASS_OPACITY_MIN,
+                    LiquidGlass.GLASS_OPACITY_MAX
+                )?.let { hint ->
+                    Text(
+                        text = hint,
+                        color = Color(0xFFD32F2F),
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(start = 4.dp, top = 4.dp)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    ThemeActionButton(text = "取消", onClick = { showGlassOpacityDialog = false })
+                    Spacer(Modifier.width(8.dp))
+                    ThemeActionButton(
+                        text = "确定",
+                        primary = true,
+                        onClick = {
+                            val raw = glassOpacityText
+                            val applied = PercentInputPolicy.resolve(
+                                raw,
+                                glassOpacitySlider.roundToInt(),
+                                LiquidGlass.GLASS_OPACITY_MIN,
+                                LiquidGlass.GLASS_OPACITY_MAX
+                            )
+                            LiquidGlass.setGlassOpacityPercent(context, applied)
+                            glassOpacityText = applied.toString()
+                            glassOpacitySlider = applied.toFloat()
+                            PercentInputPolicy.clampedToast(
+                                raw,
+                                applied,
+                                LiquidGlass.GLASS_OPACITY_MIN,
+                                LiquidGlass.GLASS_OPACITY_MAX
+                            )?.let { ToastUtil.show(context, it) }
+                            showGlassOpacityDialog = false
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showCornerDialog) {
+        DialogBox(onDismiss = { showCornerDialog = false }) {
+            Text(
+                text = "卡片圆角",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                color = MiuixTheme.colorScheme.onBackground
+            )
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                SliderPreference(
+                    title = "圆角大小",
+                    summary = "控制卡片、大卡与弹窗的圆角半径（全局生效）",
+                    value = cornerSlider,
+                    valueRange = LiquidGlass.CARD_CORNER_MIN.toFloat()..LiquidGlass.CARD_CORNER_MAX.toFloat(),
+                    valueText = "${cornerSlider.roundToInt()} dp",
+                    onClick = {},
+                    onValueChange = { value ->
+                        val rounded = value.roundToInt().toFloat()
+                        cornerSlider = rounded
+                        cornerText = rounded.toInt().toString()
+                    },
+                    onValueChangeFinished = {}
+                )
+                Spacer(Modifier.height(10.dp))
+                top.yukonga.miuix.kmp.basic.TextField(
+                    value = cornerText,
+                    onValueChange = { input ->
+                        val filtered = PercentInputPolicy.filter(input)
+                        cornerText = filtered
+                        cornerSlider = PercentInputPolicy.resolve(
+                            filtered,
+                            cornerSlider.roundToInt(),
+                            LiquidGlass.CARD_CORNER_MIN,
+                            LiquidGlass.CARD_CORNER_MAX
+                        ).toFloat()
+                    },
+                    label = "手动输入圆角（${LiquidGlass.CARD_CORNER_MIN}–${LiquidGlass.CARD_CORNER_MAX} dp）",
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                PercentInputPolicy.hint(
+                    cornerText,
+                    LiquidGlass.CARD_CORNER_MIN,
+                    LiquidGlass.CARD_CORNER_MAX
+                )?.let { hint ->
+                    Text(
+                        text = hint,
+                        color = Color(0xFFD32F2F),
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(start = 4.dp, top = 4.dp)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    ThemeActionButton(text = "取消", onClick = { showCornerDialog = false })
+                    Spacer(Modifier.width(8.dp))
+                    ThemeActionButton(
+                        text = "确定",
+                        primary = true,
+                        onClick = {
+                            val raw = cornerText
+                            val applied = PercentInputPolicy.resolve(
+                                raw,
+                                cornerSlider.roundToInt(),
+                                LiquidGlass.CARD_CORNER_MIN,
+                                LiquidGlass.CARD_CORNER_MAX
+                            )
+                            LiquidGlass.setCardCornerDp(context, applied)
+                            cornerText = applied.toString()
+                            cornerSlider = applied.toFloat()
+                            PercentInputPolicy.clampedToast(
+                                raw,
+                                applied,
+                                LiquidGlass.CARD_CORNER_MIN,
+                                LiquidGlass.CARD_CORNER_MAX
+                            )?.let { ToastUtil.show(context, it) }
+                            showCornerDialog = false
                         }
                     )
                 }

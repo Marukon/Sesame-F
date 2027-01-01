@@ -1,7 +1,9 @@
 package io.github.daqinshihuang.sesame.hook;
 
+import io.github.daqinshihuang.sesame.data.PerformanceMode;
 import io.github.daqinshihuang.sesame.util.XHelpers;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
 import java.util.HashMap;
 import java.util.Collections;
 

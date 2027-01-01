@@ -2,6 +2,7 @@ package io.github.daqinshihuang.sesame.model.normal.answerAI;
 
 import android.content.Context;
 
+import io.github.daqinshihuang.sesame.data.AppConfig;
 import io.github.daqinshihuang.sesame.data.ConfigV2;
 import io.github.daqinshihuang.sesame.data.Model;
 import io.github.daqinshihuang.sesame.data.ModelField;
@@ -184,7 +185,9 @@ public class AnswerAI extends Model {
                         @Override
                         public void write(String content) {
                             if (file != null) {
-                                FileUtil.write2File(content, file);
+                                if (!FileUtil.write2File(content, file)) {
+                                    io.github.daqinshihuang.sesame.util.Log.error("写盘失败: " + file.getAbsolutePath());
+                                }
                             }
                         }
                     }, "global", System.currentTimeMillis());
@@ -232,7 +235,19 @@ public class AnswerAI extends Model {
                 default:
                     CustomAI ai = new CustomAI(model.customAIUrl.getValue(), model.customAIModel.getValue(),
                             model.customAIKey.getValue(), model.customAIMaxTokens.getValue(), model.customAIProtocol.getValue());
-                    return ai.isConfigured() ? ai : null;
+                    if (ai.isConfigured()) {
+                        return ai;
+                    }
+                    // 全局 AI 参数兜底：扩展功能 → AI 对话右上角设置的参数对所有账号通用，
+                    // 本账号没填自定义接口时直接沿用，避免每个账号都要重新填一遍
+                    AppConfig global = AppConfig.INSTANCE;
+                    if (StringUtil.isEmpty(global.getAiUrl()) || StringUtil.isEmpty(global.getAiModel())
+                            || StringUtil.isEmpty(global.getAiKey())) {
+                        return null;
+                    }
+                    CustomAI globalAi = new CustomAI(global.getAiUrl(), global.getAiModel(),
+                            global.getAiKey(), global.getAiMaxTokens(), model.customAIProtocol.getValue());
+                    return globalAi.isConfigured() ? globalAi : null;
             }
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);

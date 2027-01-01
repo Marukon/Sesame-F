@@ -5,9 +5,6 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 
-import java.util.ArrayList;
-import java.util.List;
-
 import io.github.daqinshihuang.sesame.util.KeepAliveHelper;
 
 /**
@@ -31,6 +28,9 @@ public final class AlipayAlarmRecoveryReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         try {
+            // 模块 App 进程默认不写运行日志文件（日志页看的是宿主日志），
+            // 关掉这一行就没有任何「闹钟是否送达」的证据，排查只能靠 adb
+            android.util.Log.i(TAG, "alarm delivered, action=" + (intent == null ? null : intent.getAction()));
             if (!tryAcquireRecoverySlot(context)) {
                 io.github.daqinshihuang.sesame.util.Log.record(
                         "保活⏰闹钟恢复触发过于频繁，已跳过本次拉起，避免支付宝重启风暴");
@@ -51,14 +51,7 @@ public final class AlipayAlarmRecoveryReceiver extends BroadcastReceiver {
             } catch (Throwable ignored) {
             }
             // 2) 拉起支付宝：进程已死时转发落空，静默唤醒主进程兜底
-            List<KeepAliveHelper.WakeTarget> targets = new ArrayList<>();
-            targets.add(new KeepAliveHelper.WakeTarget(ALIPAY_PACKAGE,
-                    "com.alipay.mobile.security.widget.receiver.WidgetJSAddReceiver",
-                    "com.alipay.widget.js.add"));
-            targets.add(new KeepAliveHelper.WakeTarget(ALIPAY_PACKAGE,
-                    "com.alipay.android.msp.core.component.CertPayReceiver",
-                    "com.alipay.android.app.pay.certpay"));
-            KeepAliveHelper.wake(context, ALIPAY_PACKAGE, targets,
+            KeepAliveHelper.wake(context, ALIPAY_PACKAGE, KeepAliveHelper.hostWakeTargets(),
                     message -> {
                         android.util.Log.i(TAG, message);
                         // 同步进模块日志：拉起方式（广播/ Activity /服务）是定位重启风暴的关键证据

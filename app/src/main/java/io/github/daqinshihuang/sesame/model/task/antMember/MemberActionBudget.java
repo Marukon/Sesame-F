@@ -6,6 +6,8 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+import io.github.daqinshihuang.sesame.data.PerformanceMode;
+
 /**
  * 会员（antMember）每日请求预算：按「uid + 北京业务日」落盘，限制签到、任务列表、积分凭证、
  * 黄金票、芝麻信用、我的快递、游戏中心宝箱等各类动作的每日请求次数。
@@ -60,6 +62,8 @@ public final class MemberActionBudget {
     public static final String CAT_SESAME_CLAIM = "sesame.claim";
     /** 芝麻粒每日签到。 */
     public static final String CAT_SESAME_SIGN = "sesame.sign";
+    /** 芝麻树净化点击（单轮最多 100 次，与领奖分开计）。 */
+    public static final String CAT_SESAME_TREE = "sesame.tree";
     /** 我的快递任务（推荐+普通）。 */
     public static final String CAT_EXPRESS_TASK = "express.task";
     /** 游戏中心会员场景宝箱领取。 */
@@ -426,6 +430,114 @@ public final class MemberActionBudget {
     /** 古树其它（未归类）。 */
     public static final String CAT_TREE_OTHER = "tree.other";
 
+    /** 游戏任务组件查询（queryGameComponent 组件信息与进入前查询）。 */
+    public static final String CAT_TASKALT_COMPONENT = "taskalt.component";
+    /** 游戏任务进入与首帧上报（submitUserAction / submitEvent / submitUserPlayDurationAction）。 */
+    public static final String CAT_TASKALT_ENTER = "taskalt.enter";
+    /** 游戏中心奖励领取（drawGameCenterAward）。 */
+    public static final String CAT_TASKALT_AWARD = "taskalt.award";
+    /** 游戏中心补量（queryHomePage / completeBrowseTask / batchReceiveTaskPrize / queryRecommendGames）。 */
+    public static final String CAT_TASKALT_BROWSE = "taskalt.browse";
+    /** 频道浮动球（channeltask.floatingball.consult / complete）。 */
+    public static final String CAT_TASKALT_FLOATING = "taskalt.floating";
+    /** 流水任务落地链接查询（queryCallAppSchema 取 userToken）。 */
+    public static final String CAT_TASKALT_SCHEMA = "taskalt.schema";
+    /** 游戏组件固定奖励领取（receiveLadderTaskPrize / walkgrid.receiveZlTaskPrize）。 */
+    public static final String CAT_TASKALT_PRIZE = "taskalt.prize";
+    /** 淘宝任务上报（notifyAlipayTaskFinish）。 */
+    public static final String CAT_TASKALT_TAOBAO = "taskalt.taobao";
+    /** 淘宝人生任务上报（taobaolife antFinishTask）。 */
+    public static final String CAT_TASKALT_TAOLIFE = "taskalt.taolife";
+    /** 游戏任务其它（未归类）。 */
+    public static final String CAT_TASKALT_OTHER = "taskalt.other";
+
+    /** 奖励任务通用查询（IsolatedRewardTask.Run.query / onceToday）。 */
+    public static final String CAT_REWARD_QUERY = "reward.query";
+    /** 天天赚现金签到日历查询（signStatusQuery）。 */
+    public static final String CAT_REWARD_CASH_STATUS = "reward.cash.status";
+    /** 天天赚现金累计收益查询（benefitInfosQuery）。 */
+    public static final String CAT_REWARD_CASH_BENEFIT = "reward.cash.benefit";
+    /** 天天赚现金签到（doSign）。 */
+    public static final String CAT_REWARD_CASH_SIGN = "reward.cash.sign";
+    /** 天天赚现金满额领取（receiveCash）。 */
+    public static final String CAT_REWARD_CASH_RECEIVE = "reward.cash.receive";
+    /** 天天赚现金任务列表探针（调试日志开启时的查询/领取探测）。 */
+    public static final String CAT_REWARD_CASH_PROBE = "reward.cash.probe";
+    /** 奖励任务其它（未归类）。 */
+    public static final String CAT_REWARD_OTHER = "reward.other";
+
+    /** 其他任务-好家无忧卡签到日历查询。 */
+    public static final String CAT_OTHER_HAOJIA_SIGN_QUERY = "other.haojia.sign.query";
+    /** 其他任务-好家无忧卡签到。 */
+    public static final String CAT_OTHER_HAOJIA_SIGN = "other.haojia.sign";
+    /** 其他任务-好家无忧卡任务列表查询。 */
+    public static final String CAT_OTHER_HAOJIA_TASK_QUERY = "other.haojia.task.query";
+    /** 其他任务-好家无忧卡任务提交。 */
+    public static final String CAT_OTHER_HAOJIA_TASK_APPLY = "other.haojia.task.apply";
+    /** 其他任务-赚工分任务列表查询。 */
+    public static final String CAT_OTHER_JOB_QUERY = "other.job.query";
+    /** 其他任务-赚工分任务领取。 */
+    public static final String CAT_OTHER_JOB_APPLY = "other.job.apply";
+    /** 其他任务-赚工分任务提交。 */
+    public static final String CAT_OTHER_JOB_PROCESS = "other.job.process";
+    /** 其他任务-赚工分签到。 */
+    public static final String CAT_OTHER_JOB_SIGN = "other.job.sign";
+    /** 其他任务-未归类。 */
+    public static final String CAT_OTHER_OTHER = "other.other";
+    /** 会员积分-积分许愿（batchDecide/consult/wishMake 共用一份日预算）。 */
+    public static final String CAT_MEMBER_WISH = "member.wish";
+
+    /** 好友管理-删除单向好友。 */
+    public static final String CAT_FM_DELETE = "friendmanage.delete";
+    /** 好友管理-设置好友备注。 */
+    public static final String CAT_FM_REMARK = "friendmanage.remark";
+    /** 好友管理-未归类。 */
+    public static final String CAT_FM_OTHER = "friendmanage.other";
+
+    /** 视频红包-钱包查询（wallet.v2）。 */
+    public static final String CAT_VR_WALLET = "video.wallet";
+    /** 视频红包-预约可用任务（reserve）。 */
+    public static final String CAT_VR_RESERVE = "video.reserve";
+    /** 视频红包-未归类。 */
+    public static final String CAT_VR_OTHER = "video.other";
+
+    /** 新村答题-获取问题（getQuestion）。 */
+    public static final String CAT_RD_QUESTION = "reading.question";
+    /** 新村答题-提交答案（submitAnswer）。 */
+    public static final String CAT_RD_ANSWER = "reading.answer";
+    /** 新村答题-未归类。 */
+    public static final String CAT_RD_OTHER = "reading.other";
+
+    /** 自动加好友-发送好友申请（addFriendRequest）。 */
+    public static final String CAT_FRIEND_ADD = "friend.add";
+    /** 自动加好友-推荐好友列表（getRecommendList）。 */
+    public static final String CAT_FRIEND_RECOMMEND = "friend.recommend";
+    /** 自动加好友-甜品大战排行（queryDessertBattleRankInfo）。 */
+    public static final String CAT_FRIEND_RANK = "friend.rank";
+    /** 自动加好友-未归类。 */
+    public static final String CAT_FRIEND_OTHER = "friend.other";
+
+    /** 基础配置-自主调用 RPC 列表（rpcRequestList）。 */
+    public static final String CAT_BASE_RPC = "base.rpc";
+
+    /** 种花大作战-登录/会话（apiLogin）。 */
+    public static final String CAT_PLANTING_AUTH = "planting.auth";
+    /** 种花大作战-查询类（任务/活动/配置/状态，多为 GET）。 */
+    public static final String CAT_PLANTING_QUERY = "planting.query";
+    /** 种花大作战-动作类（签到/领奖/使用/浇水/助力/抽奖/上报）。 */
+    public static final String CAT_PLANTING_ACTION = "planting.action";
+    /** 种花大作战-口令池等其它请求。 */
+    public static final String CAT_PLANTING_OTHER = "planting.other";
+
+    /** 游戏任务补做-查询类（queryGameComponent 等）。 */
+    public static final String CAT_GAMECOMPLETE_QUERY = "gamecomplete.query";
+    /** 游戏任务补做-动作类（submitUserAction / submitEvent / 游玩时长上报）。 */
+    public static final String CAT_GAMECOMPLETE_ACTION = "gamecomplete.action";
+    /** 跳转任务补做（淘宝生活 mtop.aplatform.taobaolife.get）。 */
+    public static final String CAT_GAMECOMPLETE_THIRD = "gamecomplete.third";
+    /** 会员积分流水同步（queryMemberInfo / queryPointRecordV2 翻页）。 */
+    public static final String CAT_POINT_LEDGER = "point.ledger";
+
     /** 默认各分类每日上限（保守值；按真机实测可调）。 */
     public static Map<String, Integer> defaultLimits() {
         Map<String, Integer> m = new LinkedHashMap<>();
@@ -443,35 +555,36 @@ public final class MemberActionBudget {
         m.put(CAT_SESAME_TASK, 20);
         m.put(CAT_SESAME_CLAIM, 20);
         m.put(CAT_SESAME_SIGN, 1);
+        m.put(CAT_SESAME_TREE, 100);
         m.put(CAT_EXPRESS_TASK, 12);
         m.put(CAT_GAME_PRIZE, 40);
         m.put(CAT_ALCHEMY_SIGN, 2);
         m.put(CAT_ALCHEMY_QUERY, 20);
         m.put(CAT_ALCHEMY_ACTION, 30);
-        m.put(CAT_POINT_BOX, 4);
+        m.put(CAT_POINT_BOX, 10);
         m.put(CAT_BEAN_INDEX, 30);
         m.put(CAT_BEAN_SIGN, 2);
         m.put(CAT_BEAN_TASK, 20);
         m.put(CAT_BEAN_EXCHANGE, 3);
         m.put(CAT_GAME_SIGN, 4);
         m.put(CAT_GAME_POINT_BALL, 4);
-        m.put(CAT_GAME_P2E_POLL, 60);
-        m.put(CAT_GAME_P2E_ACT, 80);
+        m.put(CAT_GAME_P2E_POLL, 120);
+        m.put(CAT_GAME_P2E_ACT, 160);
         m.put(CAT_GAME_P2E_SIGN, 4);
         m.put(CAT_GAME_P2E_DRAW, 4);
         m.put(CAT_GAME_CASH, 12);
         m.put(CAT_GAME_MINIGAME, 80);
         m.put(CAT_GAME_EXPOSED, 24);
         m.put(CAT_WELFARE_SIGN, 2);
-        m.put(CAT_WELFARE_QUERY, 20);
+        m.put(CAT_WELFARE_QUERY, 60);
         m.put(CAT_WELFARE_TASK, 60);
-        m.put(CAT_MERCHANT_CHECK, 4);
+        m.put(CAT_MERCHANT_CHECK, 12);
         m.put(CAT_MERCHANT_SIGN, 8);
         m.put(CAT_MERCHANT_QUERY, 40);
         m.put(CAT_MERCHANT_ACTION, 60);
-        m.put(CAT_INSURANCE_QUERY, 20);
+        m.put(CAT_INSURANCE_QUERY, 60);
         m.put(CAT_INSURANCE_ACTION, 20);
-        m.put(CAT_YOUTH_QUERY, 30);
+        m.put(CAT_YOUTH_QUERY, 80);
         m.put(CAT_YOUTH_ACTION, 40);
         m.put(CAT_PARCEL_QUERY, 60);
         m.put(CAT_PARCEL_ACTION, 80);
@@ -481,7 +594,7 @@ public final class MemberActionBudget {
         m.put(CAT_EXCHANGE_BALANCE, 120);
         m.put(CAT_EXCHANGE_ACTION, 20);
         m.put(CAT_EXCHANGE_SECKILL, 360);
-        m.put(CAT_GB_HOME, 180);
+        m.put(CAT_GB_HOME, 300);
         m.put(CAT_GB_SIGN, 8);
         m.put(CAT_GB_POPUP, 12);
         m.put(CAT_GB_TASK, 240);
@@ -494,17 +607,17 @@ public final class MemberActionBudget {
         m.put(CAT_STALL_FRIEND, 160);
         m.put(CAT_STALL_TASK, 160);
         m.put(CAT_STALL_SHOP, 60);
-        m.put(CAT_STALL_MANURE, 20);
+        m.put(CAT_STALL_MANURE, 40);
         m.put(CAT_STALL_HELP, 80);
-        m.put(CAT_STALL_PROJECT, 20);
-        m.put(CAT_STALL_TICKET, 80);
+        m.put(CAT_STALL_PROJECT, 60);
+        m.put(CAT_STALL_TICKET, 120);
         m.put(CAT_STALL_OTHER, 40);
-        m.put(CAT_OCEAN_HOME, 160);
+        m.put(CAT_OCEAN_HOME, 320);
         m.put(CAT_OCEAN_FRIEND, 240);
         m.put(CAT_OCEAN_TASK, 160);
         m.put(CAT_OCEAN_REPLICA, 80);
         m.put(CAT_OCEAN_PROP, 200);
-        m.put(CAT_OCEAN_ANSWER, 8);
+        m.put(CAT_OCEAN_ANSWER, 12);
         m.put(CAT_OCEAN_ANTFISH, 300);
         m.put(CAT_OCEAN_ANTFISH_TASK, 80);
         m.put(CAT_OCEAN_OTHER, 60);
@@ -519,13 +632,17 @@ public final class MemberActionBudget {
         m.put(CAT_DODO_OTHER, 40);
         m.put(CAT_SPORTS_HOME, 160);
         m.put(CAT_SPORTS_TASK, 200);
-        m.put(CAT_SPORTS_WALK, 120);
+        m.put(CAT_SPORTS_WALK, 240);
         m.put(CAT_SPORTS_DONATE, 60);
         m.put(CAT_SPORTS_MAP, 80);
         m.put(CAT_SPORTS_CLUB, 200);
         m.put(CAT_SPORTS_ITEM, 20);
         m.put(CAT_SPORTS_ISLAND, 180);
-        m.put(CAT_SPORTS_OTHER, 40);
+        // 40 与实测用量差一个量级：天天动物猜一轮就要「配置 + 期号 + 任务名单 + 下注 + 领奖」
+        // 十几条请求（它按本分类计预算、落盘 animalguess_daily_budget.json），40 只够跑两轮，
+        // 之后全天日志都是「今日请求已达上限[运动其它/40]」+「执行结束-动物竞猜，耗时0秒」。
+        // 160 约合十轮，仍远低于其它模块的数百上限，只压重复空撞、不放开节奏。
+        m.put(CAT_SPORTS_OTHER, 160);
         m.put(CAT_DOGSPORT_HOME, 600);
         m.put(CAT_DOGSPORT_SIGN, 40);
         m.put(CAT_DOGSPORT_TASK, 900);
@@ -621,6 +738,55 @@ public final class MemberActionBudget {
         m.put(CAT_TREE_PROTECT, 120);
         m.put(CAT_TREE_EXCHANGE, 60);
         m.put(CAT_TREE_OTHER, 30);
+        m.put(CAT_TASKALT_COMPONENT, 300);
+        m.put(CAT_TASKALT_ENTER, 200);
+        m.put(CAT_TASKALT_AWARD, 120);
+        m.put(CAT_TASKALT_BROWSE, 240);
+        m.put(CAT_TASKALT_FLOATING, 120);
+        m.put(CAT_TASKALT_SCHEMA, 80);
+        m.put(CAT_TASKALT_PRIZE, 200);
+        m.put(CAT_TASKALT_TAOBAO, 80);
+        m.put(CAT_TASKALT_TAOLIFE, 80);
+        m.put(CAT_TASKALT_OTHER, 30);
+        m.put(CAT_REWARD_QUERY, 120);
+        m.put(CAT_REWARD_CASH_STATUS, 20);
+        m.put(CAT_REWARD_CASH_BENEFIT, 20);
+        m.put(CAT_REWARD_CASH_SIGN, 10);
+        m.put(CAT_REWARD_CASH_RECEIVE, 10);
+        m.put(CAT_REWARD_CASH_PROBE, 40);
+        m.put(CAT_REWARD_OTHER, 20);
+        m.put(CAT_OTHER_HAOJIA_SIGN_QUERY, 20);
+        m.put(CAT_OTHER_HAOJIA_SIGN, 10);
+        m.put(CAT_OTHER_HAOJIA_TASK_QUERY, 30);
+        m.put(CAT_OTHER_HAOJIA_TASK_APPLY, 60);
+        m.put(CAT_OTHER_JOB_QUERY, 30);
+        m.put(CAT_OTHER_JOB_APPLY, 60);
+        m.put(CAT_OTHER_JOB_PROCESS, 60);
+        m.put(CAT_OTHER_JOB_SIGN, 10);
+        m.put(CAT_OTHER_OTHER, 20);
+        m.put(CAT_MEMBER_WISH, 24);
+        m.put(CAT_FM_DELETE, 60);
+        m.put(CAT_FM_REMARK, 30);
+        m.put(CAT_FM_OTHER, 20);
+        m.put(CAT_VR_WALLET, 30);
+        m.put(CAT_VR_RESERVE, 20);
+        m.put(CAT_VR_OTHER, 20);
+        m.put(CAT_RD_QUESTION, 30);
+        m.put(CAT_RD_ANSWER, 30);
+        m.put(CAT_RD_OTHER, 20);
+        m.put(CAT_FRIEND_ADD, 100);
+        m.put(CAT_FRIEND_RECOMMEND, 30);
+        m.put(CAT_FRIEND_RANK, 30);
+        m.put(CAT_FRIEND_OTHER, 20);
+        m.put(CAT_BASE_RPC, 100);
+        m.put(CAT_PLANTING_AUTH, 10);
+        m.put(CAT_PLANTING_QUERY, 60);
+        m.put(CAT_PLANTING_ACTION, 100);
+        m.put(CAT_PLANTING_OTHER, 40);
+        m.put(CAT_GAMECOMPLETE_QUERY, 30);
+        m.put(CAT_GAMECOMPLETE_ACTION, 60);
+        m.put(CAT_GAMECOMPLETE_THIRD, 20);
+        m.put(CAT_POINT_LEDGER, 80);
         return m;
     }
 
@@ -668,6 +834,9 @@ public final class MemberActionBudget {
         }
         if (CAT_SESAME_SIGN.equals(cat)) {
             return "芝麻粒签到";
+        }
+        if (CAT_SESAME_TREE.equals(cat)) {
+            return "芝麻树净化";
         }
         if (CAT_EXPRESS_TASK.equals(cat)) {
             return "我的快递任务";
@@ -1203,6 +1372,153 @@ public final class MemberActionBudget {
         if (CAT_TREE_OTHER.equals(cat)) {
             return "古树其它";
         }
+        if (CAT_TASKALT_COMPONENT.equals(cat)) {
+            return "游戏任务组件查询";
+        }
+        if (CAT_TASKALT_ENTER.equals(cat)) {
+            return "游戏任务进入与首帧";
+        }
+        if (CAT_TASKALT_AWARD.equals(cat)) {
+            return "游戏中心奖励领取";
+        }
+        if (CAT_TASKALT_BROWSE.equals(cat)) {
+            return "游戏中心补量";
+        }
+        if (CAT_TASKALT_FLOATING.equals(cat)) {
+            return "频道浮动球";
+        }
+        if (CAT_TASKALT_SCHEMA.equals(cat)) {
+            return "跳转落地链接查询";
+        }
+        if (CAT_TASKALT_PRIZE.equals(cat)) {
+            return "游戏组件领奖";
+        }
+        if (CAT_TASKALT_TAOBAO.equals(cat)) {
+            return "淘宝任务上报";
+        }
+        if (CAT_TASKALT_TAOLIFE.equals(cat)) {
+            return "淘宝人生任务上报";
+        }
+        if (CAT_TASKALT_OTHER.equals(cat)) {
+            return "游戏任务其它";
+        }
+        if (CAT_REWARD_QUERY.equals(cat)) {
+            return "奖励任务查询";
+        }
+        if (CAT_REWARD_CASH_STATUS.equals(cat)) {
+            return "天天赚现金签到日历";
+        }
+        if (CAT_REWARD_CASH_BENEFIT.equals(cat)) {
+            return "天天赚现金累计收益";
+        }
+        if (CAT_REWARD_CASH_SIGN.equals(cat)) {
+            return "天天赚现金签到";
+        }
+        if (CAT_REWARD_CASH_RECEIVE.equals(cat)) {
+            return "天天赚现金领取";
+        }
+        if (CAT_REWARD_CASH_PROBE.equals(cat)) {
+            return "天天赚现金任务探测";
+        }
+        if (CAT_REWARD_OTHER.equals(cat)) {
+            return "奖励任务其它";
+        }
+        if (CAT_OTHER_HAOJIA_SIGN_QUERY.equals(cat)) {
+            return "好家无忧卡签到查询";
+        }
+        if (CAT_OTHER_HAOJIA_SIGN.equals(cat)) {
+            return "好家无忧卡签到";
+        }
+        if (CAT_OTHER_HAOJIA_TASK_QUERY.equals(cat)) {
+            return "好家无忧卡任务查询";
+        }
+        if (CAT_OTHER_HAOJIA_TASK_APPLY.equals(cat)) {
+            return "好家无忧卡任务提交";
+        }
+        if (CAT_OTHER_JOB_QUERY.equals(cat)) {
+            return "赚工分任务查询";
+        }
+        if (CAT_OTHER_JOB_APPLY.equals(cat)) {
+            return "赚工分任务报名";
+        }
+        if (CAT_OTHER_JOB_PROCESS.equals(cat)) {
+            return "赚工分任务完成";
+        }
+        if (CAT_OTHER_JOB_SIGN.equals(cat)) {
+            return "赚工分签到";
+        }
+        if (CAT_OTHER_OTHER.equals(cat)) {
+            return "其他任务其它";
+        }
+        if (CAT_MEMBER_WISH.equals(cat)) {
+            return "会员积分许愿";
+        }
+        if (CAT_FM_DELETE.equals(cat)) {
+            return "删除好友";
+        }
+        if (CAT_FM_REMARK.equals(cat)) {
+            return "设置好友备注";
+        }
+        if (CAT_FM_OTHER.equals(cat)) {
+            return "好友管理其它";
+        }
+        if (CAT_VR_WALLET.equals(cat)) {
+            return "视频红包钱包查询";
+        }
+        if (CAT_VR_RESERVE.equals(cat)) {
+            return "视频红包预约";
+        }
+        if (CAT_VR_OTHER.equals(cat)) {
+            return "视频红包其它";
+        }
+        if (CAT_RD_QUESTION.equals(cat)) {
+            return "新村答题获取问题";
+        }
+        if (CAT_RD_ANSWER.equals(cat)) {
+            return "新村答题提交答案";
+        }
+        if (CAT_RD_OTHER.equals(cat)) {
+            return "新村答题其它";
+        }
+        if (CAT_FRIEND_ADD.equals(cat)) {
+            return "发送好友申请";
+        }
+        if (CAT_FRIEND_RECOMMEND.equals(cat)) {
+            return "推荐好友列表";
+        }
+        if (CAT_FRIEND_RANK.equals(cat)) {
+            return "甜品大战排行";
+        }
+        if (CAT_FRIEND_OTHER.equals(cat)) {
+            return "自动加好友其它";
+        }
+        if (CAT_BASE_RPC.equals(cat)) {
+            return "自主调用RPC";
+        }
+        if (CAT_PLANTING_AUTH.equals(cat)) {
+            return "种花大作战登录";
+        }
+        if (CAT_PLANTING_QUERY.equals(cat)) {
+            return "种花大作战查询";
+        }
+        if (CAT_PLANTING_ACTION.equals(cat)) {
+            return "种花大作战动作";
+        }
+        if (CAT_PLANTING_OTHER.equals(cat)) {
+            return "种花大作战其它";
+        }
+        if (CAT_GAMECOMPLETE_QUERY.equals(cat)) {
+            return "游戏补做查询";
+        }
+        if (CAT_GAMECOMPLETE_ACTION.equals(cat)) {
+            return "游戏补做动作";
+        }
+        if (CAT_GAMECOMPLETE_THIRD.equals(cat)) {
+            return "跳转任务补做";
+        }
+        if (CAT_POINT_LEDGER.equals(cat)) {
+            return "会员积分流水";
+        }
         return cat;
     }
 
@@ -1210,9 +1526,15 @@ public final class MemberActionBudget {
     private final String scope;
     private final Map<String, Integer> limits;
     private final Map<String, Integer> counts = new LinkedHashMap<>();
+    /** 用户/自适应覆盖的每日额度；优先于默认表 */
+    private final Map<String, Integer> limitOverrides = new LinkedHashMap<>();
 
     private String dayKey = "";
     private boolean loaded;
+    /** 高频路径合并落盘：true 时每 20 次或 30 秒写一次，beginRound 会 flush */
+    private boolean persistThrottle;
+    private int pendingWrites;
+    private long lastPersistAt;
 
     public MemberActionBudget(Store store, String scope, long nowMillis) {
         this(store, scope, defaultLimits(), nowMillis);
@@ -1233,14 +1555,18 @@ public final class MemberActionBudget {
         roll(nowMillis);
     }
 
-    /** 对齐北京业务日：跨天清空内存计数并尝试从存储加载当日记录（读操作不落盘）。 */
+    /** 对齐北京业务日：跨天清空内存计数并尝试从存储加载当日记录（同日先 flush 待写计数）。 */
     public synchronized void roll(long nowMillis) {
         String today = MemberClock.todayKey(nowMillis);
         if (loaded && today.equals(dayKey)) {
+            if (persistThrottle && pendingWrites > 0) {
+                flush();
+            }
             return;
         }
         dayKey = today;
         counts.clear();
+        pendingWrites = 0;
         loaded = true;
         if (store == null) {
             return;
@@ -1264,6 +1590,17 @@ public final class MemberActionBudget {
                     }
                 }
             }
+            JSONObject ov = jo.optJSONObject("limits");
+            if (ov != null) {
+                limitOverrides.clear();
+                for (Iterator<String> it = ov.keys(); it.hasNext(); ) {
+                    String k = it.next();
+                    int v = Math.max(0, ov.optInt(k, 0));
+                    if (!norm(k).isEmpty() && v > 0) {
+                        limitOverrides.put(norm(k), v);
+                    }
+                }
+            }
         } catch (Throwable ignored) {
             counts.clear();
         }
@@ -1271,6 +1608,9 @@ public final class MemberActionBudget {
 
     /** 今日该分类是否还有额度（未知分类或额度为 0 返回 false）。 */
     public synchronized boolean canConsume(String category, long nowMillis) {
+        if (PerformanceMode.isUnlimitedBudget()) {
+            return true;
+        }
         roll(nowMillis);
         int limit = limitOf(category);
         return limit > 0 && countOf(category) < limit;
@@ -1278,14 +1618,57 @@ public final class MemberActionBudget {
 
     /** 占用一次额度并落盘；超限返回 false 且不计数、不写盘。 */
     public synchronized boolean tryConsume(String category, long nowMillis) {
+        // 直接放行且不写计数，避免放开预算后仍产生无意义的持久化写入。
+        if (PerformanceMode.isUnlimitedBudget()) {
+            return true;
+        }
         roll(nowMillis);
         if (!canConsume(category, nowMillis)) {
             return false;
         }
         String cat = norm(category);
         counts.put(cat, countOf(cat) + 1);
-        persist();
+        if (!persistThrottle) {
+            persist();
+        } else {
+            pendingWrites++;
+            long now = System.currentTimeMillis();
+            if (pendingWrites >= 20 || now - lastPersistAt >= 30_000L) {
+                flush();
+            }
+        }
         return true;
+    }
+
+    /** 高频实例开启合并落盘：每 20 次或 30 秒写一次，beginRound 时 flush。 */
+    public synchronized void setPersistThrottle(boolean enabled) {
+        this.persistThrottle = enabled;
+        if (!enabled) {
+            flush();
+        }
+    }
+
+    /** 把待写计数立即落盘。 */
+    public synchronized void flush() {
+        if (pendingWrites > 0 || !persistThrottle) {
+            persist();
+        }
+        pendingWrites = 0;
+        lastPersistAt = System.currentTimeMillis();
+    }
+
+    /** 覆盖某分类的每日额度（null 或 ≤0 清除）；设置页可调，避免只能靠「火力全开」放开预算。 */
+    public synchronized void setLimitOverride(String category, Integer limit) {
+        String cat = norm(category);
+        if (cat.isEmpty()) {
+            return;
+        }
+        if (limit == null || limit <= 0) {
+            limitOverrides.remove(cat);
+        } else {
+            limitOverrides.put(cat, limit);
+        }
+        persist();
     }
 
     public synchronized int count(String category, long nowMillis) {
@@ -1334,8 +1717,9 @@ public final class MemberActionBudget {
     }
 
     private int limitOf(String category) {
-        Integer v = limits.get(norm(category));
-        return v == null ? 0 : Math.max(0, v);
+        String cat = norm(category);
+        return io.github.daqinshihuang.sesame.util.GovernancePolicy.effectiveLimit(
+                cat, limits.get(cat), limitOverrides.get(cat));
     }
 
     private int countOf(String category) {
@@ -1362,6 +1746,13 @@ public final class MemberActionBudget {
                 }
             }
             jo.put("counts", c);
+            if (!limitOverrides.isEmpty()) {
+                JSONObject ov = new JSONObject();
+                for (Map.Entry<String, Integer> e : limitOverrides.entrySet()) {
+                    ov.put(e.getKey(), e.getValue());
+                }
+                jo.put("limits", ov);
+            }
             store.write(jo.toString());
         } catch (Throwable ignored) {
             // 落盘失败不影响本轮内存计数，下次成功写入时覆盖

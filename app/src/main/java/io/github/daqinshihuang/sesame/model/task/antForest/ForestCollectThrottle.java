@@ -6,6 +6,7 @@ import java.io.File;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
+import io.github.daqinshihuang.sesame.data.PerformanceMode;
 import io.github.daqinshihuang.sesame.util.FileUtil;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.StringUtil;
@@ -49,6 +50,10 @@ public final class ForestCollectThrottle {
     private static final long RESET_QUIET_MS = 30 * 60_000L;
     /** L3 冷却时长 */
     private static final long HEAVY_PAUSE_MS = 12 * 60_000L;
+    /** 连续多少次干净收取可降一级 */
+    private static final int CLEAN_HITS_PER_LEVEL = 25;
+    /** 命中后这段时间内不因干净收取降档，避免「降下去又被同一批请求顶回来」 */
+    private static final long CLEAN_DECAY_GUARD_MS = 60_000L;
 
     /** 下标即档位：间隔倍数 */
     private static final double[] INTERVAL_FACTOR = {1.0d, 1.5d, 2.5d, 3.5d};
@@ -76,6 +81,9 @@ public final class ForestCollectThrottle {
 
     /** 当前档位（已处理冷却过期与无命中衰减） */
     public static int level(String uid) {
+        if (PerformanceMode.isRiskControlOff()) {
+            return LEVEL_NONE;
+        }
         ensureLoaded();
         State state = STATES.get(key(uid));
         if (state == null) {
@@ -137,6 +145,9 @@ public final class ForestCollectThrottle {
 
     /** 实际允许的重试次数：取用户配置与档位上限的较小值 */
     public static int retryLimit(String uid, int configured) {
+        if (PerformanceMode.isAggressiveRetry()) {
+            return PerformanceMode.retryAttempts(Math.max(configured, 0));
+        }
         return Math.min(Math.max(configured, 0), RETRY_LIMIT[level(uid)]);
     }
 
@@ -153,7 +164,7 @@ public final class ForestCollectThrottle {
      * @param configuredMs 用户配置的「异常等待时间」，&lt;=0 表示不要等待
      */
     public static long softRejectPauseMs(String uid, long configuredMs) {
-        if (configuredMs <= 0) {
+        if (PerformanceMode.isCooldownOff() || configuredMs <= 0) {
             return 0L;
         }
         return Math.min(configuredMs, SOFT_REJECT_PAUSE_MS[level(uid)]);
@@ -161,6 +172,9 @@ public final class ForestCollectThrottle {
 
     /** L3 的冷却截止时刻；未进入 L3 返回 0 */
     public static long heavyPauseUntil(String uid) {
+        if (PerformanceMode.isCooldownOff()) {
+            return 0L;
+        }
         ensureLoaded();
         State state = STATES.get(key(uid));
         if (state == null) {
@@ -180,6 +194,9 @@ public final class ForestCollectThrottle {
      * @param source 命中来源，仅用于日志定位（如 collectEnergy:1004）
      */
     public static int onRiskHit(String uid, String source) {
+        if (PerformanceMode.isRiskControlOff()) {
+            return LEVEL_NONE;
+        }
         ensureLoaded();
         String key = key(uid);
         State state = STATES.get(key);
@@ -196,6 +213,8 @@ public final class ForestCollectThrottle {
                 return current;
             }
             state.hits = now - state.lastHitAt <= HIT_WINDOW_MS ? state.hits + 1 : 1;
+            // 新的命中把「干净收取」进度清零，恢复必须从这次命中之后重新累计
+            state.cleanHits = 0;
             int target = Math.min(LEVEL_HEAVY, Math.max(current + 1, state.hits));
             state.level = target;
             state.lastHitAt = now;
@@ -216,6 +235,56 @@ public final class ForestCollectThrottle {
     /** 命中后是否应该放弃这批气泡（L2 起不再重试） */
     public static boolean shouldAbandonBatch(String uid) {
         return level(uid) >= LEVEL_MODERATE;
+    }
+
+    /**
+     * 记录一次干净收取（服务端正常返回并带回气泡列表）。
+     * <p>只靠「静置 10 分钟降一级」恢复太慢：被封过一轮之后即使连着几百次正常收取，
+     * 也要干等满 10 分钟才肯降档，用户看到的就是「以前能收 3000，现在只有 2000」。
+     * 这里让恢复速度跟着实际干净请求走：攒够 {@link #CLEAN_HITS_PER_LEVEL} 次就降一级，
+     * 同时保留 {@link #CLEAN_DECAY_GUARD_MS} 的冷却保护，不会刚命中就立刻弹回满速。
+     */
+    public static void onCleanCollect(String uid) {
+        if (PerformanceMode.isRiskControlOff()) {
+            return;
+        }
+        ensureLoaded();
+        String key = key(uid);
+        State state = STATES.get(key);
+        if (state == null) {
+            return;
+        }
+        int level;
+        synchronized (state) {
+            long now = System.currentTimeMillis();
+            int current = decayLocked(state, now);
+            if (current <= LEVEL_NONE) {
+                return;
+            }
+            if (state.lastHitAt > 0 && now - state.lastHitAt < CLEAN_DECAY_GUARD_MS) {
+                return;
+            }
+            state.cleanHits++;
+            if (state.cleanHits < CLEAN_HITS_PER_LEVEL) {
+                return;
+            }
+            state.cleanHits = 0;
+            state.level = current - 1;
+            state.hits = Math.max(1, state.hits - 1);
+            // 降级计时从现在重新算：下一次降级同样要再攒一轮干净请求
+            state.lastHitAt = now;
+            state.updatedAt = now;
+            if (state.level < LEVEL_HEAVY) {
+                state.expireAt = 0L;
+            }
+            level = state.level;
+            if (level <= LEVEL_NONE) {
+                STATES.remove(key);
+            }
+            persist();
+        }
+        Log.record("森林收取🌿 连续干净收取，档位降为 L" + level
+                + (level <= LEVEL_NONE ? "（已恢复满速）" : ""));
     }
 
     /** 处理冷却过期与无命中衰减，必须在持有 state 锁时调用 */
@@ -246,6 +315,7 @@ public final class ForestCollectThrottle {
     private static void reset(State state, long now) {
         state.level = LEVEL_NONE;
         state.hits = 0;
+        state.cleanHits = 0;
         state.expireAt = 0L;
         state.updatedAt = now;
     }
@@ -289,6 +359,7 @@ public final class ForestCollectThrottle {
                     State state = new State();
                     state.level = Math.min(LEVEL_HEAVY, Math.max(0, item.optInt("level", 0)));
                     state.hits = Math.max(0, item.optInt("hits", 0));
+                    state.cleanHits = Math.max(0, item.optInt("cleanHits", 0));
                     state.lastHitAt = item.optLong("lastHitAt", 0L);
                     state.updatedAt = item.optLong("updatedAt", 0L);
                     state.expireAt = item.optLong("expireAt", 0L);
@@ -315,6 +386,7 @@ public final class ForestCollectThrottle {
                 JSONObject item = new JSONObject();
                 item.put("level", state.level);
                 item.put("hits", state.hits);
+                item.put("cleanHits", state.cleanHits);
                 item.put("lastHitAt", state.lastHitAt);
                 item.put("updatedAt", state.updatedAt);
                 item.put("expireAt", state.expireAt);
@@ -331,6 +403,8 @@ public final class ForestCollectThrottle {
     private static final class State {
         int level;
         int hits;
+        /** 本轮降档后已累计的干净收取次数 */
+        int cleanHits;
         long lastHitAt;
         long updatedAt;
         long expireAt;

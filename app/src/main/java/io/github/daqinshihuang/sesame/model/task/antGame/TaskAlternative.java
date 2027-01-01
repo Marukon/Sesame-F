@@ -1,5 +1,9 @@
 package io.github.daqinshihuang.sesame.model.task.antGame;
 
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -10,14 +14,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
-import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.model.normal.base.BaseModel;
+import io.github.daqinshihuang.sesame.model.task.antForest.AntForestRpcCall;
 import io.github.daqinshihuang.sesame.model.task.antGame.MiniGameTaskTable;
 import io.github.daqinshihuang.sesame.model.task.antGame.MiniGameVendorReporter;
-import io.github.daqinshihuang.sesame.mtop.bridge.MtopCaller;
+import io.github.daqinshihuang.sesame.model.task.sesameSports.SesameSportsWindow;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.MessageUtil;
 import io.github.daqinshihuang.sesame.util.ResponseBrief;
+import io.github.daqinshihuang.sesame.util.Statistics;
 import io.github.daqinshihuang.sesame.util.Status;
 import io.github.daqinshihuang.sesame.util.TimeUtil;
 import io.github.daqinshihuang.sesame.util.idMap.MiniGameTaskListMap;
@@ -42,6 +47,25 @@ public final class TaskAlternative {
 
     /** 游戏中心 paladinx 版本号。 */
     private static final String PALADINX_VERSION = "2.19.50";
+
+    /** 森林乐园试玩容器版本号（真机抓包 2021005155672857 手动完成样本）。 */
+    private static final String LEYUAN_PALADINX_VERSION = "2.2.17";
+
+    /** 森林乐园试玩任务渠道与场景码。 */
+    private static final String LEYUAN_CHANNEL = "lianyun_senlin_leyuan";
+    private static final String LEYUAN_TASK_SCENE = "ANTFOREST_LEYUAN_DAILY_TASK";
+
+    /**
+     * 无厂商协议的森林乐园试玩任务：真实拉起 H5 游戏容器运行。
+     * 平台侧只认真实容器里页面自己发出的游玩事件，直接模拟 RPC 不会让任务完成。
+     */
+    private static final long LEYUAN_REAL_PLAY_FIRST_QUERY_MS = 180_000L;
+    private static final long LEYUAN_REAL_PLAY_POLL_INTERVAL_MS = 10_000L;
+    private static final long LEYUAN_REAL_PLAY_MAX_MS = 240_000L;
+    private static final long LEYUAN_REAL_PLAY_HIDE_LIFETIME_MS = 270_000L;
+    private static final Object LEYUAN_REAL_PLAY_LOCK = new Object();
+    private static final java.util.Set<String> LEYUAN_PLAY_ACTIVE =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
 
     /** 游戏中心默认渠道号：链接里不带 chInfo 时使用。 */
     private static final String DEFAULT_CH_INFO = "zfbhy_mc_wkenoz66";
@@ -417,6 +441,8 @@ public final class TaskAlternative {
 
     /** @param allowHeartDonat 是否允许「爱心捐赠」类链接任务走领奖流程（原 LinkTaskAlternative 的行为） */
     public static boolean handleGameTask(GameTask task, boolean allowHeartDonat) {
+        // 自动开轮：60 秒内无请求即视为新一轮，避免每进来一个任务就重置单轮计数与熔断状态
+        TaskAlternativeRequestGate.beginRoundIfIdle();
         //第1步：分项黑名单优先——命中则返回 false，让任务继续走原有正常步骤
         if (MiniGameTaskListMap.isBlacklisted(task.listTitle, task.title)) {
             return false;
@@ -426,6 +452,10 @@ public final class TaskAlternative {
         boolean gameTask = isGameTaskLike(task) || MiniGameTaskListMap.isGameTask(task.listTitle, task.title);
         if (!gameTask && !thirdParty) {
             return false;
+        }
+        //本轮已熔断（风控/繁忙/连续失败/预算耗尽）：已接管的任务直接跳过，不再发起任何请求
+        if (TaskAlternativeRequestGate.isStopped()) {
+            return true;
         }
         //普通浏览类常规流程就能完成，不接管（第三方跳转/游戏任务不适用此排除）
         if (!gameTask && !thirdParty && isBrowseTask(task)) {
@@ -548,6 +578,9 @@ public final class TaskAlternative {
      *         无论阶梯是否推进、厂商是否可上报；false 表示链接不完整、无法进入
      */
     public static boolean completeByLink(GameTask task) {
+        if (TaskAlternativeRequestGate.isStopped()) {
+            return false;
+        }
         try {
             if (isThirdPartyJump(task.targetUrl)) {
                 return completeThirdPartyJump(task);
@@ -570,9 +603,10 @@ public final class TaskAlternative {
                 chInfo = DEFAULT_CH_INFO;
             }
             String channel = channelOf(task.targetUrl);
+            boolean leyuanTrial = isLeyuanTrialTask(task, channel);
             String sceneId = urlParam(task.targetUrl, "scene");
             if (sceneId.isEmpty()) {
-                sceneId = task.sceneCode;
+                sceneId = leyuanTrial && !channel.isEmpty() ? channel : task.sceneCode;
             }
             String taskId = gameParam(task.targetUrl, "taskId");
             String subScene = gameParam(task.targetUrl, "subScene");
@@ -613,8 +647,14 @@ public final class TaskAlternative {
             String componentResp = requestString("com.alipay.gamecenteruprod.biz.rpc.queryGameComponent", "[" + query + "]");
             List<LadderAction> ladderActions = ladderActionsOf(componentResp, appId);
             //2/3. 进入游戏 + 首帧事件（报文结构与客户端一致）
-            String[] submit = submitEnterAndFirstFrame(appId, chInfo, sceneId);
-            TimeUtil.sleep(500);
+            String enterPaladinx = leyuanTrial ? LEYUAN_PALADINX_VERSION : PALADINX_VERSION;
+            String gameVersion = knownGameVersion(appId);
+            if (gameVersion.isEmpty()) {
+                gameVersion = MiniGameTaskTable.version(appId);
+            }
+            String[] submit = submitEnterAndFirstFrame(appId, chInfo, sceneId, enterPaladinx,
+                    gameVersion, leyuanTrial);
+            TaskAlternativeRequestGate.pause(500L);
             //4. 厂商侧登录+行为上报：游戏中心只记录「进入游戏」，游戏内进度必须由厂商服务器接收
             //    skipVendorReport=true（黑名单任务）时跳过，仅保留平台侧链接模拟+领奖+补量
             boolean vendorSupported = !task.skipVendorReport && MiniGameVendorReporter.supports(appId);
@@ -685,6 +725,9 @@ public final class TaskAlternative {
                     // 一轮内把该游戏所有未完成阶梯按各自差值报满：
                     // 同动作码的累计任务共用一次上报（取最大差值），不同动作码分别上报
                     for (LadderAction ladderAction : ladderActions) {
+                        if (TaskAlternativeRequestGate.isStopped()) {
+                            break;
+                        }
                         vendorOk |= MiniGameVendorReporter.report(appId, task.name(), channel,
                                 ladderAction.code, ladderAction.times, task.listTitle);
                     }
@@ -700,6 +743,10 @@ public final class TaskAlternative {
                                     + ")，结果=" + (vendorOk ? "成功" : "失败")
                             : "无适配(sdk=" + MiniGameVendorReporter.sdkName(appId) + "，未实现协议)"));
             MessageUtil.logByTaskList(task.listTitle, "游戏任务🔗链接模拟[" + task.name() + "]");
+            //4.1 无厂商协议的森林乐园试玩任务：拉起真实 H5 游戏容器运行，完成后自动领奖
+            if (leyuanTrial && !vendorSupported && !task.skipVendorReport) {
+                startLeyuanRealPlayReporter(task, appId, chInfo, sceneId);
+            }
             //5. 组件任务固定奖励：阶梯任务 / 走格子任务
             receiveComponentPrizes(componentResp, appId, chInfo, task.listTitle);
             //6. 游戏中心补量：首屏浏览任务 / 推荐游戏（每个场景每天一次）
@@ -730,6 +777,10 @@ public final class TaskAlternative {
     private static final java.util.Set<String> DONE_EXTRA_SCENES = new java.util.HashSet<>();
     private static final java.util.Set<String> DONE_RECOMMEND_APPS = new java.util.HashSet<>();
     private static String extraSceneDay = "";
+
+    /** 当日已确认抽奖活动未开放的场景：不再逐轮探 drawGameCenterAward。 */
+    private static final java.util.Set<String> DRAW_MISSING_SCENES = new java.util.HashSet<>();
+    private static String drawMissingDay = "";
 
     /**
      * 游戏中心补量：
@@ -774,6 +825,20 @@ public final class TaskAlternative {
      * {@code bizType} 取场景码首段（{@code ANTFOREST_ENERGY_RAIN_TASK → ANTFOREST}）。
      */
     private static void drawGameCenterAwards(String sceneId, String listTitle) {
+        if (TaskAlternativeRequestGate.isStopped()) {
+            return;
+        }
+        String today = TimeUtil.getDateStr();
+        synchronized (DRAW_MISSING_SCENES) {
+            if (!today.equals(drawMissingDay)) {
+                drawMissingDay = today;
+                DRAW_MISSING_SCENES.clear();
+            }
+            // 当日已确认活动未开放：不再逐轮探接口，避免无效请求
+            if (DRAW_MISSING_SCENES.contains(sceneId)) {
+                return;
+            }
+        }
         try {
             JSONObject body = new JSONObject();
             body.put("batchDrawCount", 10);
@@ -788,6 +853,13 @@ public final class TaskAlternative {
                 return;
             }
             JSONObject jo = new JSONObject(response);
+            if (isDrawActivityMissing(jo)) {
+                synchronized (DRAW_MISSING_SCENES) {
+                    DRAW_MISSING_SCENES.add(sceneId);
+                }
+                Log.i("游戏任务🎁领奖[" + sceneId + "]#抽奖活动未开放，今日跳过");
+                return;
+            }
             JSONArray awards = jo.optJSONArray("gameCenterDrawAwardList");
             if (awards != null && awards.length() > 0) {
                 MessageUtil.logByTaskList(listTitle, "游戏任务🎁领奖[" + sceneId + "]#共 " + awards.length()
@@ -801,6 +873,16 @@ public final class TaskAlternative {
         }
     }
 
+    /** 抽奖活动未开放 / 不存在：当日不再请求。 */
+    private static boolean isDrawActivityMissing(JSONObject jo) {
+        if (jo == null) {
+            return false;
+        }
+        return "2600000010".equals(jo.optString("code"))
+                || jo.optString("desc").contains("抽奖活动不存在")
+                || jo.optString("resultMessage").contains("抽奖活动不存在");
+    }
+
     /** 场景码首段作为 bizType：{@code ANTFOREST_ENERGY_RAIN_TASK → ANTFOREST}。 */
     private static String bizTypeOf(String sceneId) {
         int index = sceneId.indexOf('_');
@@ -809,6 +891,9 @@ public final class TaskAlternative {
 
     /** 首屏浏览任务与每日凭证。 */
     private static void completeBrowseTasks(String sceneId) {
+        if (TaskAlternativeRequestGate.isStopped()) {
+            return;
+        }
         try {
             JSONObject body = new JSONObject();
             body.put("alreadyDisplayedGeneralDeliveryPopups", new JSONArray());
@@ -837,6 +922,9 @@ public final class TaskAlternative {
             }
             if (browse != null) {
                 for (int i = 0; i < browse.length(); i++) {
+                    if (TaskAlternativeRequestGate.isStopped()) {
+                        break;
+                    }
                     JSONObject item = browse.optJSONObject(i);
                     if (item == null || item.optInt("targetProgress", 1) <= 0) {
                         continue;
@@ -848,6 +936,9 @@ public final class TaskAlternative {
                     requestString("com.alipay.gamecenteruprod.biz.rpc.external.gamecenter.completeBrowseTask",
                             "[" + complete + "]");
                 }
+            }
+            if (TaskAlternativeRequestGate.isStopped()) {
+                return;
             }
             if (module.optInt("needReceiveTaskCertCnt", 0) > 0) {
                 JSONObject prize = new JSONObject();
@@ -863,6 +954,9 @@ public final class TaskAlternative {
 
     /** 推荐游戏补进入事件；带 trafficDriverId 的顺带走频道浮动球。 */
     private static void completeRecommendGames(String sceneId, String chInfo, String listTitle) {
+        if (TaskAlternativeRequestGate.isStopped()) {
+            return;
+        }
         try {
             JSONObject body = new JSONObject();
             body.put("sceneId", sceneId);
@@ -881,6 +975,9 @@ public final class TaskAlternative {
                 return;
             }
             for (int i = 0; i < games.length(); i++) {
+                if (TaskAlternativeRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject item = games.optJSONObject(i);
                 if (item == null) {
                     continue;
@@ -913,6 +1010,9 @@ public final class TaskAlternative {
     private static void completeChannelFloatingBall(String sceneId, String appId,
                                                     String trafficDriverId, String gameModuleId,
                                                     String listTitle) {
+        if (TaskAlternativeRequestGate.isStopped()) {
+            return;
+        }
         try {
             JSONObject consult = new JSONObject();
             consult.put("sceneId", sceneId);
@@ -939,6 +1039,9 @@ public final class TaskAlternative {
 
     /** 推荐游戏只补「进入 + 首帧」，不再重复补量。 */
     private static void enterGameOnly(String appId, String chInfo, String sceneId) {
+        if (TaskAlternativeRequestGate.isStopped()) {
+            return;
+        }
         try {
             JSONObject query = new JSONObject();
             query.put("appId", appId);
@@ -947,7 +1050,7 @@ public final class TaskAlternative {
             query.put("scene", sceneId);
             query.put("closeAd", false);
             requestString("com.alipay.gamecenteruprod.biz.rpc.queryGameComponent", "[" + query + "]");
-            TimeUtil.sleep(300);
+            TaskAlternativeRequestGate.pause(300L);
             submitEnterAndFirstFrame(appId, chInfo, sceneId);
         } catch (Throwable t) {
             Log.i(TAG, "enterGameOnly err: " + t.getMessage());
@@ -964,22 +1067,43 @@ public final class TaskAlternative {
      */
     private static String[] submitEnterAndFirstFrame(String appId, String chInfo, String sceneId)
             throws Throwable {
+        return submitEnterAndFirstFrame(appId, chInfo, sceneId, PALADINX_VERSION,
+                MiniGameTaskTable.version(appId), false);
+    }
+
+    private static String[] submitEnterAndFirstFrame(String appId, String chInfo, String sceneId,
+                                                     String paladinxVersion, String gameVersion,
+                                                     boolean leyuanWebGame)
+            throws Throwable {
         JSONObject enter = new JSONObject();
         enter.put("actionCode", "enterGame");
         enter.put("gameId", appId);
-        enter.put("paladinxVersion", PALADINX_VERSION);
+        enter.put("paladinxVersion", paladinxVersion);
         enter.put("source", "gameFramework");
         String enterBody = "[" + enter + "]";
         String enterResp = requestString("com.alipay.gamecenteruprod.biz.rpc.v3.submitUserAction", enterBody);
+        if (leyuanWebGame) {
+            // H5 小游戏容器会先上报 loading_completed，服务端据此建立本轮游玩会话
+            JSONObject loadingAttr = new JSONObject();
+            loadingAttr.put("CH_INFO", chInfo);
+            loadingAttr.put("CPS_ID", "unknown");
+            if (gameVersion != null && !gameVersion.isEmpty()) {
+                loadingAttr.put("GAME_VERSION", gameVersion);
+            }
+            loadingAttr.put("PALADINX_VERSION", paladinxVersion);
+            loadingAttr.put("PLAY_SCENE", "NORMAL");
+            loadingAttr.put("SCENE_ID", sceneId);
+            requestString("com.alipay.gameevent.biz.rpc.submitEvent", "[" + buildGameEvent(
+                    appId, loadingAttr, "loading_completed", "my.reportLoadingCompleted", "_0") + "]");
+        }
         JSONObject attr = new JSONObject();
         attr.put("ALIVE_ENTER", "0");
         attr.put("CH_INFO", chInfo);
         attr.put("CPS_ID", "unknown");
-        String gameVersion = MiniGameTaskTable.version(appId);
-        if (!gameVersion.isEmpty()) {
+        if (gameVersion != null && !gameVersion.isEmpty()) {
             attr.put("GAME_VERSION", gameVersion);
         }
-        attr.put("PALADINX_VERSION", PALADINX_VERSION);
+        attr.put("PALADINX_VERSION", paladinxVersion);
         attr.put("PLAY_SCENE", "NORMAL");
         attr.put("SCENE_ID", sceneId);
         JSONObject event = new JSONObject();
@@ -987,12 +1111,213 @@ public final class TaskAlternative {
         event.put("eventAttrMap", attr);
         event.put("eventId", "GAME_FIRST_FRAME");
         event.put("idempotentNo", "platform_" + System.currentTimeMillis() + "_"
-                + RANDOM.nextInt(100000) + "_0");
+                + RANDOM.nextInt(100000) + (leyuanWebGame ? "_1" : "_0"));
         event.put("source", "paladinx_auto");
         String eventBody = "[" + event + "]";
         String eventResp = requestString("com.alipay.gameevent.biz.rpc.submitEvent", eventBody);
         return new String[]{enterBody, enterResp, eventBody, eventResp};
     }
+
+    private static JSONObject buildGameEvent(String appId, JSONObject attrs, String eventId,
+                                            String source, String suffix) throws JSONException {
+        JSONObject event = new JSONObject();
+        event.put("appId", appId);
+        event.put("eventAttrMap", attrs);
+        event.put("eventId", eventId);
+        event.put("idempotentNo", "platform_" + System.currentTimeMillis() + "_"
+                + RANDOM.nextInt(100000) + suffix);
+        event.put("source", source);
+        return event;
+    }
+
+    /** 森林乐园试玩任务判定：任务场景/渠道属于乐园日常试玩。 */
+    private static boolean isLeyuanTrialTask(GameTask task, String channel) {
+        boolean leyuan = LEYUAN_TASK_SCENE.equals(task.taskSceneCode)
+                || (channel != null && channel.contains(LEYUAN_CHANNEL))
+                || (task.targetUrl != null && task.targetUrl.contains(LEYUAN_CHANNEL));
+        if (!leyuan) {
+            return false;
+        }
+        String action = task.bizKey == null ? "" : task.bizKey;
+        return action.contains("QDRW_LYRC") || task.title.contains("玩") || task.title.contains("试玩");
+    }
+
+    /** 真机抓包已知的试玩游戏版本号；其他游戏退回静态适配表。 */
+    private static String knownGameVersion(String appId) {
+        if ("2021005155672857".equals(appId)) {
+            return "1.0.92";
+        }
+        return "";
+    }
+
+    /**
+     * 无厂商协议的乐园试玩任务：用真实 H5 容器打开游戏页面隐形运行约 3 分钟，
+     * 待服务端判定 FINISHED 后自动领奖并关闭容器。
+     * <p>实测直接模拟 submitUserPlayDurationAction / game_play 不会让任务完成，
+     * 必须让真实容器页面自己上报游玩事件；多个试玩任务串行执行，避免容器互相覆盖。
+     */
+    private static void startLeyuanRealPlayReporter(final GameTask task, final String appId,
+                                                    final String chInfo, final String sceneId) {
+        final String taskType = task.bizKey == null ? "" : task.bizKey;
+        final String sceneCode = firstNonEmpty(task.taskSceneCode, LEYUAN_TASK_SCENE);
+        if (taskType.isEmpty()) {
+            return;
+        }
+        final String activeKey = sceneCode + "|" + taskType + "|" + appId + "|" + chInfo;
+        if (!LEYUAN_PLAY_ACTIVE.add(activeKey)) {
+            Log.i(TAG, "乐园试玩⏭️[" + task.name() + "]#已有真实试玩线程运行中");
+            return;
+        }
+        Thread thread = new Thread(() -> {
+            try {
+                synchronized (LEYUAN_REAL_PLAY_LOCK) {
+                    Context context = TaskAlternativeRpcCall.context();
+                    if (context == null) {
+                        Log.record("森林乐园⏳试玩任务[" + task.title + "]#无法获取容器上下文");
+                        return;
+                    }
+                    Log.record("森林乐园🎮试玩任务[" + task.title + "]#拉起真实游戏容器 appId=" + appId
+                            + " 场景=" + sceneId);
+                    SesameSportsWindow.beginStealth(LEYUAN_REAL_PLAY_HIDE_LIFETIME_MS);
+                    boolean launched = false;
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(task.targetUrl));
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        intent.setPackage(context.getPackageName());
+                        context.startActivity(intent);
+                        launched = true;
+                    } catch (Throwable t) {
+                        Log.err(TAG, "乐园试玩拉起游戏失败[" + task.title + "]:", t);
+                    }
+                    if (!launched) {
+                        SesameSportsWindow.endStealth();
+                        return;
+                    }
+                    long startAt = System.currentTimeMillis();
+                    long nextQueryAt = startAt + LEYUAN_REAL_PLAY_FIRST_QUERY_MS;
+                    String lastStatus = "UNKNOWN";
+                    int claimFailures = 0;
+                    try {
+                        while (true) {
+                            long now = System.currentTimeMillis();
+                            if (now >= nextQueryAt) {
+                                if (now - startAt > LEYUAN_REAL_PLAY_MAX_MS) {
+                                    break;
+                                }
+                                JSONObject current = queryLeyuanTask(sceneCode, taskType);
+                                if (current != null) {
+                                    String status = current.optString("taskStatus", "");
+                                    lastStatus = status;
+                                    if ("RECEIVED".equals(status)) {
+                                        Log.record("森林乐园✅试玩任务[" + task.title + "]#已完成并领取");
+                                        return;
+                                    }
+                                    if ("FINISHED".equals(status)) {
+                                        int need = current.optInt("awardCount")
+                                                - current.optInt("alreadyReceiveAwardCount");
+                                        if (need <= 0) {
+                                            Log.record("森林乐园✅试玩任务[" + task.title + "]#已完成无待领奖励");
+                                            return;
+                                        }
+                                        String rights = String.valueOf(current.optInt("rightsTimes"));
+                                        String awardKey = "forest::optionalplay::award::" + sceneCode
+                                                + "/" + taskType + "#" + rights;
+                                        if (Status.hasFlagToday(awardKey)) {
+                                            Log.record("森林乐园✅试玩任务[" + task.title + "]#当日已领奖");
+                                            return;
+                                        }
+                                        String source = firstNonEmpty(current.optString("source"),
+                                                "ch_appcenter__chsub_9patch");
+                                        // 单次领奖响应为空或畸形时降级为空对象，避免抖动终止整条试玩轮询线程
+                                        JSONObject r;
+                                        try {
+                                            String awardRaw = AntForestRpcCall.receiveTaskAwardopengreen(
+                                                    source, sceneCode, taskType);
+                                            r = new JSONObject(awardRaw == null || awardRaw.trim().isEmpty()
+                                                    ? "{}" : awardRaw);
+                                        } catch (Throwable t) {
+                                            Log.i(TAG, "乐园试玩领奖响应解析失败: " + t.getMessage());
+                                            r = new JSONObject();
+                                        }
+                                        if (MessageUtil.checkSuccess(TAG, r)) {
+                                            Status.flagToday(awardKey);
+                                            int inc = r.optInt("incAwardCount");
+                                            String awardType = current.optString("awardType", "能量");
+                                            JSONObject cfg = r.optJSONObject("taskConfigResultVO");
+                                            if (cfg != null) {
+                                                awardType = cfg.optString("awardType", awardType);
+                                            }
+                                            if ("能量".equals(awardType)
+                                                    || "ENERGY".equalsIgnoreCase(awardType)) {
+                                                Log.forest("森林乐园🎖️领取[" + task.title
+                                                        + "]奖励[" + inc + "g能量]");
+                                                Statistics.addData(Statistics.DataType.COLLECTED, inc);
+                                            } else {
+                                                Log.forest("森林乐园🎖️领取[" + task.title
+                                                        + "]奖励[" + awardType + "*" + inc + "]");
+                                            }
+                                            return;
+                                        }
+                                        claimFailures++;
+                                        Log.record("森林乐园⚠️试玩任务[" + task.title
+                                                + "]#已完成但领奖未成功(" + claimFailures + ")："
+                                                + ResponseBrief.brief(r.toString()));
+                                        if (claimFailures >= 3) {
+                                            return;
+                                        }
+                                    }
+                                }
+                                nextQueryAt = System.currentTimeMillis()
+                                        + LEYUAN_REAL_PLAY_POLL_INTERVAL_MS;
+                            }
+                            // 试玩是后台线程轮询：走统一节拍，熔断后也能及时退出
+                            TaskAlternativeRequestGate.pause(1000L);
+                        }
+                        Log.forest("森林乐园⏳试玩任务[" + task.title
+                                + "]#真实试玩等待超时，状态=" + lastStatus);
+                    } finally {
+                        SesameSportsWindow.endStealth();
+                    }
+                }
+            } catch (Throwable t) {
+                Log.err(TAG, "乐园试玩真实容器流程异常[" + task.title + "]:", t);
+            } finally {
+                LEYUAN_PLAY_ACTIVE.remove(activeKey);
+            }
+        }, "Sesame-LeyuanPlay-" + appId);
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private static JSONObject queryLeyuanTask(String sceneCode, String taskType) {
+        try {
+            JSONObject jo = new JSONObject(AntForestRpcCall.queryOptionalPlay());
+            if (!MessageUtil.checkSuccess(TAG, jo)) {
+                Log.i(TAG, "乐园试玩🔎任务列表拉取失败：" + ResponseBrief.brief(jo.toString()));
+                return null;
+            }
+            JSONObject playInfo = jo.optJSONObject("taskTriggerPlayInfo");
+            JSONArray list = playInfo == null ? null : playInfo.optJSONArray("taskList");
+            if (list == null) {
+                return null;
+            }
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject t = list.optJSONObject(i);
+                if (t == null || !taskType.equals(t.optString("taskType"))) {
+                    continue;
+                }
+                String tScene = t.optString("sceneCode", "");
+                if (!tScene.isEmpty() && !sceneCode.equals(tScene)) {
+                    continue;
+                }
+                return t;
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "queryLeyuanTask err:", t);
+        }
+        return null;
+    }
+
 
     /** 游戏任务参数：先取直连参数，再解析链接里的 {@code originalMap} JSON。 */
     private static String gameParam(String url, String key) {
@@ -1065,6 +1390,9 @@ public final class TaskAlternative {
      * @return true 表示已发起上报；false 表示链接里没有可用参数
      */
     public static boolean completeThirdPartyJump(GameTask task) {
+        if (TaskAlternativeRequestGate.isStopped()) {
+            return false;
+        }
         try {
             String sceneCode = urlParamDeep(task.targetUrl, "iepTaskSceneCode");
             if (sceneCode.isEmpty()) {
@@ -1079,12 +1407,12 @@ public final class TaskAlternative {
             }
             String userToken = queryUserToken(sceneCode);
             if (!userToken.isEmpty()) {
-                String response = MtopCaller.call(ApplicationHook.getClassLoader(),
+                String response = TaskAlternativeRpcCall.callMtop(
                         "mtop.tmall.farm.orchard.task.notifyAlipayTaskFinish",
                         "{\"sceneCode\":\"FUGUO\",\"convertTag\":\"" + sceneCode
                                 + "\",\"userToken\":\"" + userToken
                                 + "\",\"ttid\":\"" + TB_TTID + "\"}",
-                        "{\"referer\":\"" + FARM_REFERER + "\"}", false, false, 15000);
+                        "{\"referer\":\"" + FARM_REFERER + "\"}");
                 MessageUtil.logByTaskList(task.listTitle, "跳转任务↗️任务跳转第三方[" + task.name() + "]" + retMessage(response));
                 return true;
             }
@@ -1104,6 +1432,9 @@ public final class TaskAlternative {
      * {@code external_task_param} 里编码的 JSON（「逛一逛淘宝拍照」等淘宝落地页）。
      */
     private static boolean finishByTaobaoLife(GameTask task) throws JSONException {
+        if (TaskAlternativeRequestGate.isStopped()) {
+            return false;
+        }
         String userToken = urlParamDeep(task.targetUrl, "userToken");
         if (userToken.isEmpty()) {
             userToken = urlParamDeep(task.targetUrl, "third_token");
@@ -1147,9 +1478,9 @@ public final class TaskAlternative {
         data.put("bizType", "achievement.antFinishTask");
         data.put("bizParam", bizParam.toString());
         data.put("ttid", TB_TTID);
-        String response = MtopCaller.call(ApplicationHook.getClassLoader(),
+        String response = TaskAlternativeRpcCall.callMtop(
                 "mtop.aplatform.taobaolife.get", data.toString(),
-                "{\"referer\":\"" + TAOBAO_REFERER + "\"}", false, false, 15000);
+                "{\"referer\":\"" + TAOBAO_REFERER + "\"}");
         MessageUtil.logByTaskList(task.listTitle, "跳转任务↗️任务跳转第三方[" + task.name() + "]" + retMessage(response));
         return true;
     }
@@ -1212,6 +1543,9 @@ public final class TaskAlternative {
 
     /** {@code alipay.antmember.callApp.queryCallAppSchema}：从落地链接里取 userToken。 */
     private static String queryUserToken(String sceneCode) throws JSONException {
+        if (TaskAlternativeRequestGate.isStopped()) {
+            return "";
+        }
         String response = requestString("alipay.antmember.callApp.queryCallAppSchema",
                 "[{\"sceneCode\":\"" + sceneCode + "\"}]");
         if (response.isEmpty()) {
@@ -1383,7 +1717,8 @@ public final class TaskAlternative {
      */
     private static void receiveComponentPrizes(String componentResp, String appId,
                                                String chInfo, String listTitle) {
-        if (componentResp == null || componentResp.isEmpty()) {
+        if (componentResp == null || componentResp.isEmpty()
+                || TaskAlternativeRequestGate.isStopped()) {
             return;
         }
         try {
@@ -1427,6 +1762,9 @@ public final class TaskAlternative {
         String activityId = component.optString("activityId");
         int claimed = 0;
         for (int i = 0; i < list.length() && claimed < 20; i++) {
+            if (TaskAlternativeRequestGate.isStopped()) {
+                break;
+            }
             JSONObject item = list.optJSONObject(i);
             if (item == null || item.optBoolean("hasReceived")) {
                 continue;
@@ -1443,6 +1781,9 @@ public final class TaskAlternative {
             int taskIndex = item.optInt("taskIndex");
             String taskModuleType = item.optString("taskModuleType", moduleType);
             for (int j = 0; j < prizes.length() && claimed < 20; j++) {
+                if (TaskAlternativeRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject prize = prizes.optJSONObject(j);
                 if (prize == null || prize.optBoolean("receivedPrize")) {
                     continue;
@@ -1551,8 +1892,7 @@ public final class TaskAlternative {
     }
 
     private static String requestString(String method, String data) {
-        String response = ApplicationHook.requestString(method, data);
-        return response == null ? "" : response;
+        return TaskAlternativeRpcCall.call(method, data);
     }
 
     /**

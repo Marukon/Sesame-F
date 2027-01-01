@@ -576,7 +576,9 @@ final class AntForestTask {
                     if (taskInfoList == null) {
                         continue;
                     }
-                    doubleCheck = doForsetTaskList(taskInfoList, canWaterFriend, waterFriendEnergy) || doubleCheck;
+                    // 只看本轮是否真的动了：把上一轮结果一起 OR 进来会永远为 true（初值 true），
+                    // 复核循环固定跑满 5 遍，每遍都重取任务列表并重走全部任务，白白烧掉每日预算。
+                    doubleCheck = doForsetTaskList(taskInfoList, canWaterFriend, waterFriendEnergy);
                 }
             }
             doubleCheck = true;
@@ -599,7 +601,8 @@ final class AntForestTask {
                 if (taskInfoList == null || taskInfoList.length() == 0) {
                     return;
                 }
-                doubleCheck = doForsetTaskList(taskInfoList, canWaterFriend, waterFriendEnergy) || doubleCheck;
+                // 同上：必须按本轮结果决定是否再核一遍，OR 累积会让复核固定跑满 5 遍
+                doubleCheck = doForsetTaskList(taskInfoList, canWaterFriend, waterFriendEnergy);
             }
         } catch (Throwable t) {
             Log.err(TAG, "queryTaskList err:", t);
@@ -984,8 +987,6 @@ final class AntForestTask {
     static Outcome attemptFinishTask(String sceneCode, String taskType, String taskTitle) {
         try {
             JSONObject jo = new JSONObject(AntForestRpcCall.finishTask(sceneCode, taskType));
-            //检查并标记黑名单任务
-            MessageUtil.checkResultCodeAndMarkTaskBlackList("AntForestVitalityTaskList", AntForestV2.blackTaskKey(taskTitle), jo);
             ForestRequestGate.pause(500);
             if (MessageUtil.checkSuccess(TAG, jo)) {
                 Log.forest("森林任务🧾️完成[" + taskTitle + "]");
@@ -998,8 +999,15 @@ final class AntForestTask {
             // （GYG_* / TAOBAO_* / NONGCHANG_* 等，如森林图书馆、淘宝人生、科普视频、点淘、淘宝特价版、
             // 芭芭农场、摇一摇、买菜、薅羊毛）；不再按 taskType 维护白名单
             if (TaskAlternative.hit(jo, sceneCode)) {
+                /*
+                 * 记「可疑错误」必须放到这里：400000040 是外跳类任务的正常返回，随后伪申报多半能补上。
+                 * 原先在拿到响应时就记命中，导致「外跳→伪申报成功」的任务每做一次都攒 1 次可疑，
+                 * 攒满 3 次就被自动拉黑（日志里的「可疑错误第 N/3 次命中」就是这么来的）。
+                 */
                 return Outcome.UNSUPPORTED;
             }
+            // 真正的失败（任务下架、不可做、参数被拒）才计入自动拉黑的连续确认
+            MessageUtil.checkResultCodeAndMarkTaskBlackList("AntForestVitalityTaskList", AntForestV2.blackTaskKey(taskTitle), jo);
             Log.forest("完成任务[" + taskTitle + "]失败");
             return Outcome.UNABLE;
         } catch (Throwable t) {

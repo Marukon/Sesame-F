@@ -3,7 +3,6 @@ package io.github.daqinshihuang.sesame.mtop.intervallimit;
 import io.github.daqinshihuang.sesame.rpc.intervallimit.DefaultIntervalLimit;
 import io.github.daqinshihuang.sesame.rpc.intervallimit.FixedOrRangeIntervalLimit;
 import io.github.daqinshihuang.sesame.rpc.intervallimit.IntervalLimit;
-import io.github.daqinshihuang.sesame.util.TimeUtil;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -43,16 +42,6 @@ public class MtopIntervalLimit {
     }
 
     public static void enterIntervalLimit(String apiName) {
-        IntervalLimit intervalLimit = MTOP_LIMIT_MAP.get(apiName);
-        if (intervalLimit == null) {
-            intervalLimit = DEFAULT_LIMIT;
-        }
-        synchronized (intervalLimit) {
-            long sleep = intervalLimit.getInterval() - System.currentTimeMillis() + intervalLimit.getTime();
-            if (sleep > 0) {
-                TimeUtil.sleep(sleep);
-            }
-            intervalLimit.setTime(System.currentTimeMillis());
-        }
+        IntervalLimit.enter(MTOP_LIMIT_MAP, apiName, DEFAULT_LIMIT);
     }
 }

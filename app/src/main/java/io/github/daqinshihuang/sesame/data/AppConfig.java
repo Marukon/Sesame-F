@@ -30,6 +30,39 @@ public class AppConfig {
     @JsonIgnore
     private boolean init;
 
+    // ===== 自定义支付宝版本号（全局，不分账号）=====
+    /** 开启后把支付宝对外暴露的 PackageInfo.versionName / versionCode 改成下面两个值 */
+    private Boolean fakeVersionEnabled = false;
+    /** 自定义 versionName（如 10.8.30.8000）；空则不覆盖 */
+    private String fakeVersionName = "";
+    /** 自定义 versionCode（long，如 1881）；<=0 则不覆盖 */
+    private Long fakeVersionCode = 0L;
+
+    // Kotlin(UI) 编译早于 Java 注解处理，显式写访问器，不依赖 lombok @Data 生成
+    public Boolean getFakeVersionEnabled() {
+        return fakeVersionEnabled;
+    }
+
+    public void setFakeVersionEnabled(Boolean value) {
+        fakeVersionEnabled = value;
+    }
+
+    public String getFakeVersionName() {
+        return fakeVersionName;
+    }
+
+    public void setFakeVersionName(String value) {
+        fakeVersionName = value == null ? "" : value;
+    }
+
+    public Long getFakeVersionCode() {
+        return fakeVersionCode;
+    }
+
+    public void setFakeVersionCode(Long value) {
+        fakeVersionCode = value == null ? 0L : value;
+    }
+
     private Boolean newUI = true;
     private Boolean languageSimplifiedChinese = true;
 
@@ -57,6 +90,8 @@ public class AppConfig {
     private Boolean enableViewErrorLog = true;
     private Boolean enableViewRuntimeLog = true;
     private Boolean logViewByRun = false;
+    /** 日志详略：true=详细（术语后补白话说明），false=简略（保持原始短句） */
+    private Boolean logVerboseDetail = true;
     /** 日志查看器：新日志到达时是否自动滚动到最新（默认开）。关闭后完全手动滚动。 */
     private Boolean logAutoFollow = true;
     /**
@@ -128,6 +163,34 @@ public class AppConfig {
      */
     private Boolean keepWifiOnWake = true;
 
+    /**
+     * 秒杀日用闹钟式强唤醒。
+     * <p>普通精确闹钟在深度睡眠下可能被推迟；{@code setAlarmClock} 属于系统级闹钟，几乎必定准点，
+     * 代价是状态栏会出现闹钟图标，所以默认关闭、由用户按需打开。
+     */
+    private Boolean seckillAlarmClock = false;
+
+    /**
+     * 模块 App 自身进程前台服务常驻。
+     * <p>常驻后存活巡检和秒杀唤醒闹钟才有稳定落点，但会留一条常驻通知，故默认关闭。
+     */
+    private Boolean keepAliveForeground = false;
+
+    /**
+     * 卡顿归因（排查用，默认关闭）。
+     * <p>打开后宿主主线程用 Choreographer 记录超过 200ms 的掉帧，并把当时的后台动作
+     * （模块名 / 森林收取好友序号）一起写进日志；关闭时不留任何回调，零开销。
+     * <p>只观测、不改任何执行节拍与功能，仅供排查「支付宝或模块页为何卡」使用。
+     */
+    private Boolean jankTrace = false;
+
+    /**
+     * 每日请求上限倍率（百分比）：100 为默认，可选 100/150/200/300。
+     * <p>3.9.0 的请求治理默认额度对好友多、轮次密的用户偏紧，这里给用户一个无需开启
+     * 「火力全开」（同时关闭风控与接口冷却）即可安全放宽预算的入口。
+     */
+    private Integer governanceBudgetScale = 100;
+
     // 模块级开关：原先是按账号存在 BaseModel 里，现改为全局（注入进程与模块 App 共用同一份）
     private Boolean newRpc = true;
     /** 数值设置输入方式：true 使用滑块，false 使用旧版展开输入窗口。 */
@@ -136,6 +199,63 @@ public class AppConfig {
     private Integer toastOffsetY = 0;
     private Boolean enableOnGoing = false;
     private Boolean closeCaptchaDialog = true;
+    /** 需要隐藏的支付宝底栏按钮 code（finance / video / message），全局配置，与账号无关 */
+    private java.util.List<String> hideAlipayTabs = new java.util.ArrayList<>();
+
+    // 全局 AI 配置：扩展功能 → AI 对话右上角设置，所有账号的答题/对话统一使用，不再按账号保存
+    private Boolean aiEnabled = true;
+    private String aiUrl = "";
+    private String aiModel = "";
+    private String aiKey = "";
+    private Integer aiMaxTokens = 1024;
+
+    public java.util.List<String> getHideAlipayTabs() {
+        return hideAlipayTabs;
+    }
+
+    public Boolean getAiEnabled() {
+        return aiEnabled == null || aiEnabled;
+    }
+
+    public void setAiEnabled(Boolean value) {
+        aiEnabled = value;
+    }
+
+    public String getAiUrl() {
+        return aiUrl == null ? "" : aiUrl;
+    }
+
+    public void setAiUrl(String value) {
+        aiUrl = value == null ? "" : value;
+    }
+
+    public String getAiModel() {
+        return aiModel == null ? "" : aiModel;
+    }
+
+    public void setAiModel(String value) {
+        aiModel = value == null ? "" : value;
+    }
+
+    public String getAiKey() {
+        return aiKey == null ? "" : aiKey;
+    }
+
+    public void setAiKey(String value) {
+        aiKey = value == null ? "" : value;
+    }
+
+    public Integer getAiMaxTokens() {
+        return aiMaxTokens == null ? 1024 : aiMaxTokens;
+    }
+
+    public void setAiMaxTokens(Integer value) {
+        aiMaxTokens = value == null ? 1024 : value;
+    }
+
+    public void setHideAlipayTabs(java.util.List<String> value) {
+        hideAlipayTabs = value == null ? new java.util.ArrayList<>() : value;
+    }
 
     /**
      * 已同意的条款版本，与 {@link Agreement#VERSION} 比较，小于即需重新确认。
@@ -187,6 +307,38 @@ public class AppConfig {
         keepWifiOnWake = value;
     }
 
+    public Boolean getSeckillAlarmClock() {
+        return seckillAlarmClock;
+    }
+
+    public void setSeckillAlarmClock(Boolean value) {
+        seckillAlarmClock = value;
+    }
+
+    public Boolean getKeepAliveForeground() {
+        return keepAliveForeground;
+    }
+
+    public void setKeepAliveForeground(Boolean value) {
+        keepAliveForeground = value;
+    }
+
+    public Boolean getJankTrace() {
+        return jankTrace;
+    }
+
+    public void setJankTrace(Boolean value) {
+        jankTrace = value;
+    }
+
+    public Integer getGovernanceBudgetScale() {
+        return governanceBudgetScale;
+    }
+
+    public void setGovernanceBudgetScale(Integer value) {
+        governanceBudgetScale = value;
+    }
+
     public Boolean getEnableOnGoing() {
         return enableOnGoing;
     }
@@ -209,6 +361,15 @@ public class AppConfig {
 
     public void setLogViewByRun(Boolean value) {
         logViewByRun = value;
+    }
+
+    /** 日志详略：默认详细（给术语加上白话说明），关闭后只显示原始短句。 */
+    public Boolean getLogVerboseDetail() {
+        return logVerboseDetail;
+    }
+
+    public void setLogVerboseDetail(Boolean value) {
+        logVerboseDetail = value;
     }
 
     public Boolean getLogAutoFollow() { return logAutoFollow; }
@@ -476,6 +637,8 @@ public class AppConfig {
 
     public static synchronized AppConfig load() {
         File appConfigFile = new File(APP_CONFIG_DIRECTORY_FILE, "appConfig.json");
+        // 清掉上次被中断的原子写临时文件（配置根/账号/*.tmp*），避免目录里越攒越多 0 字节垃圾
+        FileUtil.cleanupStaleTempFiles(APP_CONFIG_DIRECTORY_FILE, 24L * 60 * 60 * 1000, 2);
         loadFailed = false;
         try {
             if (appConfigFile.exists()) {
@@ -514,6 +677,9 @@ public class AppConfig {
             loadFailed = true;
             unload();
         }
+        // 把用户配置的每日请求上限倍率同步到治理层，注入进程与模块 App 各自 load 后即时生效
+        io.github.daqinshihuang.sesame.util.GovernancePolicy.setBudgetScalePercent(
+                INSTANCE.getGovernanceBudgetScale() == null ? 100 : INSTANCE.getGovernanceBudgetScale());
         INSTANCE.setInit(true);
         return INSTANCE;
     }

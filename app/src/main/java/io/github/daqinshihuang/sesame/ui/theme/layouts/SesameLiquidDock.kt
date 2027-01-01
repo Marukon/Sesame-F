@@ -49,7 +49,9 @@ internal fun SesameLiquidDock(
     size: DockSize,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    edgeHighlightAlpha: Float = 1f,
+    capsuleChromaticAberration: Boolean = true
 ) {
     val dark = CrystalTheme.colorScheme.surface.luminance() < .35f
     val level = packLevel
@@ -67,13 +69,16 @@ internal fun SesameLiquidDock(
         isLightTheme = !dark,
         accentColor = CrystalTheme.colorScheme.primary,
         glass = glass,
-        refraction = strength
+        refraction = strength,
+        edgeHighlightAlpha = edgeHighlightAlpha,
+        capsuleChromaticAberration = capsuleChromaticAberration
     ) {
         destinations.forEachIndexed { index, item ->
             val active = selectedIndex == index
+            val scheme = CrystalTheme.colorScheme
             val ink = if (active) {
-                CrystalTheme.colorScheme.primary
-            } else if (dark) Color.White else CrystalPalette.ink
+                scheme.primary
+            } else scheme.onSurfaceVariantSummary
             LiquidBottomTab(onClick = { select.value(index) }, modifier = Modifier.semantics { selected = active }) {
                 Icon(if (active) item.filled else item.outline, contentDescription = null,
                     tint = ink, modifier = Modifier.size(size.icon))

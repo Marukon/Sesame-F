@@ -9,6 +9,7 @@ import io.github.daqinshihuang.sesame.data.ModelFields;
 
 import io.github.daqinshihuang.sesame.data.ModelGroup;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.BooleanModelField;
+import io.github.daqinshihuang.sesame.data.modelFieldExt.IntegerModelField;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.SelectModelField;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.StringModelField;
 import io.github.daqinshihuang.sesame.data.task.ModelTask;
@@ -102,10 +103,18 @@ public class AntMember extends BaseAntMember {
 
     /** 同轮核对配置（见 TaskAlternative.verify） */
     private static final TaskAlternative.VerifyConfig VERIFY_CFG = new TaskAlternative.VerifyConfig(
-            "AntMember", "AntMemberTaskList", "会员任务", "游戏中心", true, msg -> Log.other(msg));
+            "AntMember", "AntMemberTaskList", "会员任务（新版）", "游戏中心", true, msg -> Log.other(msg));
 
     /** 游戏中心宝箱每日上限（首页 {@code taskModule.dailyTaskCertCntUpperLimit} 的兜底值）。 */
     private static final int GAME_CENTER_CERT_LIMIT = 30;
+
+    /** 「会员任务丨新旧切换」的当日标记：一侧确认无待做任务后置位，两侧都置位就当天停手。 */
+    private static final String FLAG_SWITCH_NEW_DONE = "MemberTaskSwitch::newDone";
+    private static final String FLAG_SWITCH_LEGACY_DONE = "MemberTaskSwitch::legacyDone";
+    private static final String FLAG_SWITCH_BOTH_DONE = "MemberTaskSwitch::bothDone";
+    /** 每天最多来回切几次：防止两侧都判「做完」时反复翻面 */
+    private static final String INT_SWITCH_TIMES = "MemberTaskSwitch::times";
+    private static final int MAX_SWITCH_PER_DAY = 4;
 
     @Override
     public String getName() {
@@ -121,10 +130,16 @@ public class AntMember extends BaseAntMember {
     private BooleanModelField AutoAntMemberTaskList;
     private SelectModelField AntMemberTaskList;
 
-    // 会员广告任务：独立开关 + 独立黑名单，与会员任务互不干扰（运行共用取数、各自过滤）
+    // 会员任务（旧版）：原「会员广告任务」开关，恢复重构前的会员任务流程；新版由 AntMemberTask 承载
     private BooleanModelField enableAdTask;
     private BooleanModelField AutoAntMemberAdTaskList;
     private SelectModelField AntMemberAdTaskList;
+
+    /**
+     * 会员任务丨新旧切换：打开后新版与旧版互斥，同一时间只跑一侧；
+     * 一侧今日无待做任务后自动切到另一侧，两侧都做完就当天停手。
+     */
+    private BooleanModelField memberTaskAutoSwitch;
 
     private BooleanModelField memberSign;
     private SelectModelField memberPointExchangeBenefitList;
@@ -142,6 +157,9 @@ public class AntMember extends BaseAntMember {
     private BooleanModelField memberSecKillSuccessNotify;
     /** 秒杀库存自动刷新区间：前秒,后秒,间隔秒（整点前 N 秒到整点后 M 秒内每 K 秒刷一次库存） */
     private StringModelField memberPointExchangeStockRefresh;
+    // ===== 积分许愿（wishCamp）：每天 7 次、每次扣 30 积分；仅部分账号有该活动 =====
+    private BooleanModelField wishCamp;
+    private IntegerModelField wishCampInterval;
     
     private BooleanModelField collectSesame;
     private BooleanModelField AutoMemberCreditSesameTaskList;
@@ -196,13 +214,20 @@ public class AntMember extends BaseAntMember {
     @Override
     public ModelFields getFields() {
         ModelFields modelFields = new ModelFields();
-        modelFields.addField(AntMemberTask = new BooleanModelField("AntMemberTask", "会员任务", false));
-        modelFields.addField(AutoAntMemberTaskList = new BooleanModelField("AutoAntMemberTaskList", "会员任务 | 自动黑名单", true).setDependsOn("AntMemberTask"));
-        modelFields.addField(AntMemberTaskList = new SelectModelField("AntMemberTaskList", "会员任务 | 黑名单列表", new LinkedHashSet<>(), AlipayAntMemberTaskList::getList).setDependsOn("AutoAntMemberTaskList"));
-        modelFields.addField(enableAdTask = new BooleanModelField("AntMemberAdTask", "会员广告任务", false));
-        modelFields.addField(AutoAntMemberAdTaskList = new BooleanModelField("AutoAntMemberAdTaskList", "会员广告任务 | 自动黑名单", true).setDependsOn("AntMemberAdTask"));
-        modelFields.addField(AntMemberAdTaskList = new SelectModelField("AntMemberAdTaskList", "会员广告任务 | 黑名单列表", new LinkedHashSet<>(), AlipayAntMemberAdTaskList::getList).setDependsOn("AutoAntMemberAdTaskList"));
+        // 新旧两侧互斥：开关本身不绑定依赖，避免用户同时打开后两边各跑一遍
+        modelFields.addField(memberTaskAutoSwitch = new BooleanModelField("memberTaskAutoSwitch", "会员任务丨新旧切换", false)
+                .setDescription("打开后新版与旧版会员任务互斥：只启用一侧，一侧今日做完自动切到另一侧，不会同时开启"));
+        modelFields.addField(AntMemberTask = new BooleanModelField("AntMemberTask", "会员任务（新版）", false));
+        modelFields.addField(AutoAntMemberTaskList = new BooleanModelField("AutoAntMemberTaskList", "会员任务（新版） | 自动黑名单", true).setDependsOn("AntMemberTask"));
+        modelFields.addField(AntMemberTaskList = new SelectModelField("AntMemberTaskList", "会员任务（新版） | 黑名单列表", new LinkedHashSet<>(), AlipayAntMemberTaskList::getList).setDependsOn("AutoAntMemberTaskList"));
+        modelFields.addField(enableAdTask = new BooleanModelField("AntMemberAdTask", "会员任务（旧版）", false));
+        modelFields.addField(AutoAntMemberAdTaskList = new BooleanModelField("AutoAntMemberAdTaskList", "会员任务（旧版） | 自动黑名单", true).setDependsOn("AntMemberAdTask"));
+        modelFields.addField(AntMemberAdTaskList = new SelectModelField("AntMemberAdTaskList", "会员任务（旧版） | 黑名单列表", new LinkedHashSet<>(), AlipayAntMemberAdTaskList::getList).setDependsOn("AutoAntMemberAdTaskList"));
         modelFields.addField(memberSign = new BooleanModelField("memberSign", "会员签到", false));
+        modelFields.addField(wishCamp = new BooleanModelField("wishCamp", "会员积分 | 积分许愿", false)
+                .setDescription("支付宝会员「积分许愿」：每天 7 次、每次扣 30 积分；仅部分账号有该活动，没活动的账号自动跳过"));
+        modelFields.addField(wishCampInterval = new IntegerModelField("wishCampInterval", "会员积分 | 许愿间隔(毫秒)", 3000, 2000, 8000)
+                .setDependsOn("wishCamp"));
         // 会员积分：父开关统一控制「秒杀兑换」下的商品、时间点与刷新节奏，避免平铺一长串
         modelFields.addField(memberPointExchangeSecKill = new BooleanModelField("memberPointExchangeSecKill", "会员积分 | 秒杀兑换", true));
         modelFields.addField(memberPointExchangeBenefitList = new SelectModelField("memberPointExchangeBenefitList", "会员积分 | 权益列表", new LinkedHashSet<>(), MemberBenefit::getList,
@@ -277,14 +302,14 @@ public class AntMember extends BaseAntMember {
             //初始任务列表：拉取成功才写当日标记，失败留到下一轮重试
             if (!hasFlag("BlackList::initMember")) {
                 if (initMemberTaskListMap(AutoAntMemberTaskList.getValue(), AutoMemberCreditSesameTaskList.getValue(),
-                        AntMemberTask.getValue(), collectSesame.getValue())) {
+                        AntMemberTask.getValue() || enableAdTask.getValue(), collectSesame.getValue())) {
                     flagDay("BlackList::initMember");
                 }
             }
             else if (AntMemberTaskListMap.getMap().isEmpty() && !hasFlag("BlackList::initMemberRecover")) {
                 // 当天已初始化过、映射却为空：补拉一次，否则配置页候选项会一直是空的
                 if (initMemberTaskListMap(AutoAntMemberTaskList.getValue(), AutoMemberCreditSesameTaskList.getValue(),
-                        AntMemberTask.getValue(), collectSesame.getValue())) {
+                        AntMemberTask.getValue() || enableAdTask.getValue(), collectSesame.getValue())) {
                     flagDay("BlackList::initMemberRecover");
                 }
             }
@@ -292,35 +317,60 @@ public class AntMember extends BaseAntMember {
             if (memberSign.getValue()) {
                 memberSign();
             }
+            if (wishCamp != null && Boolean.TRUE.equals(wishCamp.getValue())) {
+                runWishCamp();
+            }
             
-            if (AntMemberTask.getValue()) {
+            boolean autoSwitch = Boolean.TRUE.equals(memberTaskAutoSwitch.getValue());
+            if (autoSwitch) {
+                normalizeMemberTaskSwitch();
+            }
+            boolean runNewTask = Boolean.TRUE.equals(AntMemberTask.getValue());
+            boolean runLegacyTask = Boolean.TRUE.equals(enableAdTask.getValue());
+            if (runNewTask || runLegacyTask) {
                 if (!hasFlag("MemberTask::queryPointCertDone")) {
                     if (queryPointCert(1, 8)) {
                         flagDay("MemberTask::queryPointCertDone");
                     }
                 }
-                // 两个列表各自限流，互不门控：「可领任务」列表才是浏览任务的主要来源，
-                // 不能因为 signPageTaskList 被限流就整体跳过
-                runSignPageTaskList(false, AntMemberTaskList.getValue());
-                runQueryAllStatusTaskList(false, AntMemberTaskList.getValue());
             }
-            if (enableAdTask.getValue()) {
-                if (AutoAntMemberAdTaskList.getValue()) {
-                    Set<String> blackList = MessageUtil.presetBlackList("AntMember", "AntMemberAdTaskList");
-                    Set<String> whiteList = new LinkedHashSet<>();
-                    whiteList.add("会员签到");
-                    whiteList.add("会员积分");
-                    whiteList.add("游戏中心");
-                    whiteList.add("黄金票");
-                    whiteList.add("福利金");
-                    whiteList.add("网商银行");
-                    whiteList.add("蚂蚁积分");
-                    whiteList.add("攒积分");
-                    MessageUtil.syncTaskBlackList("会员广告任务", "AntMemberAdTaskList", blackList, whiteList, AntMemberAdTaskList);
+            if (runLegacyTask && Boolean.TRUE.equals(AutoAntMemberAdTaskList.getValue())) {
+                // 旧版候选项与旧版黑名单：与新版列表分开维护，互不覆盖
+                Set<String> blackList = MessageUtil.presetBlackList("AntMember", "AntMemberAdTaskList");
+                Set<String> whiteList = new LinkedHashSet<>();
+                whiteList.add("会员签到");
+                whiteList.add("会员积分");
+                whiteList.add("游戏中心");
+                whiteList.add("黄金票");
+                whiteList.add("福利金");
+                whiteList.add("网商银行");
+                whiteList.add("蚂蚁积分");
+                whiteList.add("攒积分");
+                MessageUtil.syncTaskBlackList("会员任务（旧版）", "AntMemberAdTaskList", blackList, whiteList, AntMemberAdTaskList);
+            }
+            if (runNewTask) {
+                // 新版会员任务：统一任务列表（含浏览、游戏、广告任务），旧版黑名单条目一并生效
+                Set<String> memberBlacklist = new LinkedHashSet<>();
+                if (AntMemberTaskList.getValue() != null) {
+                    memberBlacklist.addAll(AntMemberTaskList.getValue());
                 }
-                // 广告任务：复用会员任务的取数结果(共享缓存)，只处理 adTask=true 且无 targetBusiness 的任务
-                runSignPageTaskList(true, AntMemberAdTaskList.getValue());
-                runQueryAllStatusTaskList(true, AntMemberAdTaskList.getValue());
+                if (AntMemberAdTaskList.getValue() != null) {
+                    memberBlacklist.addAll(AntMemberAdTaskList.getValue());
+                }
+                if (!autoSwitch || !hasFlag(FLAG_SWITCH_NEW_DONE)) {
+                    if (runMemberTaskList(memberBlacklist) && autoSwitch) {
+                        switchMemberTaskSide(true);
+                    }
+                }
+            } else if (runLegacyTask) {
+                // 旧版会员任务：重构前的接口与浏览上报流程，黑名单单独一份
+                Set<String> legacyBlacklist = AntMemberAdTaskList.getValue() == null
+                        ? new LinkedHashSet<>() : AntMemberAdTaskList.getValue();
+                if (!autoSwitch || !hasFlag(FLAG_SWITCH_LEGACY_DONE)) {
+                    if (runLegacyMemberTaskList(legacyBlacklist) && autoSwitch) {
+                        switchMemberTaskSide(false);
+                    }
+                }
             }
             
             // 权益库每天无条件刷新一次：勾选列表与整点秒杀的候选都依赖它
@@ -414,12 +464,86 @@ public class AntMember extends BaseAntMember {
         }
     }
     
+    /** 初始化候选列表与正式任务列表共用会员节拍、守卫、日预算和结果分级。 */
+    private static JSONObject initTaskListRpc(String key, String category,
+                                              java.util.function.Supplier<String> rpc) {
+        if (PACER.isStopped() || !GUARD.tryRequest("initMemberTaskList", key, 4)
+                || !consumeBudget(category)) {
+            return null;
+        }
+        try {
+            JSONObject jo = new JSONObject(rpc.get());
+            MemberResultPolicy.Outcome outcome = MemberResultPolicy.classify(jo);
+            if (BaseAntMember.isSuccess(jo) && (outcome == MemberResultPolicy.Outcome.UNKNOWN
+                    || outcome == MemberResultPolicy.Outcome.RETRYABLE)) {
+                outcome = MemberResultPolicy.Outcome.SUCCESS;
+            }
+            recordOutcome(outcome);
+            paceSleep();
+            return jo;
+        } catch (TaskCancelledException e) {
+            throw e;
+        } catch (Throwable t) {
+            recordOutcome(MemberResultPolicy.Outcome.RETRYABLE);
+            paceSleep();
+            return null;
+        }
+    }
+
+    /** 会员任务丨新旧切换：两侧互斥，打开后只保留一侧；都关着时默认启用新版。 */
+    private void normalizeMemberTaskSwitch() {
+        boolean newOn = Boolean.TRUE.equals(AntMemberTask.getValue());
+        boolean legacyOn = Boolean.TRUE.equals(enableAdTask.getValue());
+        if (newOn && legacyOn) {
+            enableAdTask.setObjectValue(false);
+            saveMemberTaskSwitch("新旧互斥，已自动关闭旧版会员任务");
+        } else if (!newOn && !legacyOn) {
+            AntMemberTask.setObjectValue(true);
+            saveMemberTaskSwitch("两侧都未开启，已自动启用新版会员任务");
+        }
+    }
+
+    /**
+     * 一侧今日已无待做任务：翻到另一侧并落盘。
+     * <p>两侧都已完成就不再翻面，避免同一批列表被反复取数；切换次数也有当日上限。
+     */
+    private void switchMemberTaskSide(boolean finishedNew) {
+        flagDay(finishedNew ? FLAG_SWITCH_NEW_DONE : FLAG_SWITCH_LEGACY_DONE);
+        boolean otherDone = hasFlag(finishedNew ? FLAG_SWITCH_LEGACY_DONE : FLAG_SWITCH_NEW_DONE);
+        if (otherDone) {
+            if (!hasFlag(FLAG_SWITCH_BOTH_DONE)) {
+                flagDay(FLAG_SWITCH_BOTH_DONE);
+                Log.record("会员任务丨新旧切换✅新版与旧版今日均已完成，不再切换");
+            }
+            return;
+        }
+        int times = Status.getIntFlagToday(INT_SWITCH_TIMES);
+        if (times >= MAX_SWITCH_PER_DAY) {
+            Log.i(TAG, "会员任务丨新旧切换⏭️今日已切换" + times + "次，停止自动切换");
+            return;
+        }
+        String finished = finishedNew ? "新版" : "旧版";
+        String next = finishedNew ? "旧版" : "新版";
+        AntMemberTask.setObjectValue(!finishedNew);
+        enableAdTask.setObjectValue(finishedNew);
+        Status.setIntFlagToday(INT_SWITCH_TIMES, times + 1);
+        saveMemberTaskSwitch(finished + "今日已完成，自动切到" + next);
+    }
+
+    private void saveMemberTaskSwitch(String message) {
+        if (ConfigV2.save(UserIdMap.getCurrentUid(), false)) {
+            Log.record("会员任务丨新旧切换🔁" + message);
+        } else {
+            Log.record("会员任务丨新旧切换⚠️" + message + "，但配置保存失败");
+        }
+    }
+
     /**
      * 初始化会员任务候选（积分凭证 / 可领任务 / 芝麻信用）。
      *
      * @return 是否真正拉到列表：失败返回 false，调用方据此决定是否写当日标记（下一轮可重试）
      */
-    public static boolean initMemberTaskListMap(boolean AutoAntMemberTaskList, boolean AutoMemberCreditSesameTaskList, boolean AntMemberTask, boolean collectSesame) {
+    public boolean initMemberTaskListMap(boolean AutoAntMemberTaskList, boolean AutoMemberCreditSesameTaskList, boolean AntMemberTask, boolean collectSesame) {
         try {
             //初始化AntMemberTaskListMap
             AntMemberTaskListMap.load();
@@ -481,30 +605,17 @@ public class AntMember extends BaseAntMember {
                 }
                 while (hasNextPage);
                 
-                jo = new JSONObject(AntMemberRpcCall.queryAllStatusTaskList());
-                if (MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(jo))) {
-                    JSONArray availableTaskList = jo.optJSONArray("availableTaskList");
-                    if (availableTaskList != null) {
-                        for (int i = 0; i < availableTaskList.length(); i++) {
-                            JSONObject task = availableTaskList.optJSONObject(i);
-                            JSONObject taskConfigInfo = task == null ? null : task.optJSONObject("taskConfigInfo");
-                            String name = taskConfigInfo == null ? "" : taskConfigInfo.optString("name", "");
-                            if (!name.isEmpty()) {
-                                AntMemberTaskListMap.add(name, name);
-                            }
-                        }
-                    }
-                    JSONArray taskHistoryList = jo.optJSONArray("taskHistoryList");
-                    if (taskHistoryList != null) {
-                        for (int i = 0; i < taskHistoryList.length(); i++) {
-                            JSONObject task = taskHistoryList.optJSONObject(i);
-                            JSONObject taskConfigInfo = task == null ? null : task.optJSONObject("taskConfigInfo");
-                            String name = taskConfigInfo == null ? "" : taskConfigInfo.optString("name", "");
-                            if (!name.isEmpty()) {
-                                AntMemberTaskListMap.add(name, name);
-                            }
-                        }
-                    }
+                // 只补候选，不改已选黑名单；复用同一轮列表缓存，避免初始化再单独打列表接口触发限流
+                Set<String> normalNames = new LinkedHashSet<>();
+                Set<String> adNames = new LinkedHashSet<>();
+                collectCandidates(normalNames, adNames);
+                for (String name : normalNames) {
+                    AntMemberTaskListMap.add(name, name);
+                    AntMemberAdTaskListMap.add(name, name);
+                }
+                for (String name : adNames) {
+                    AntMemberTaskListMap.add(name, name);
+                    AntMemberAdTaskListMap.add(name, name);
                 }
                 
                 //保存任务到配置文件
@@ -525,7 +636,7 @@ public class AntMember extends BaseAntMember {
                     }
                     
                     // 2~4. 批量写回黑/白名单并保存
-                    MessageUtil.syncTaskBlackList("会员任务", "AntMemberTaskList", blackList, whiteList, AntMemberTaskList);
+                    MessageUtil.syncTaskBlackList("会员任务（新版）", "AntMemberTaskList", blackList, whiteList, AntMemberTaskList);
                 }
             }
             //初始化MemberCreditSesameTaskListMap
@@ -2735,11 +2846,21 @@ public class AntMember extends BaseAntMember {
      */
     public static void queryPointBallList() {
         try {
-            String response = ApplicationHook.requestString("com.alipay.gamecenteruprod.biz.rpc.v3.queryPointBallList", "[{}]");
-            JSONObject jsonObject = new JSONObject(response);
-            if (MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(jsonObject))) {
-                JSONArray pointBallList = jsonObject.optJSONObject("data") == null
-                        ? null : jsonObject.getJSONObject("data").optJSONArray("pointBallList");
+            if (!consumeBudget(MemberActionBudget.CAT_GAME_POINT_BALL)) {
+                return;
+            }
+            JSONObject jsonObject = parseQuiet(AntMemberRpcCall.queryPointBallList());
+            if (jsonObject == null) {
+                recordOutcome(MemberResultPolicy.Outcome.RETRYABLE);
+                paceSleep();
+                return;
+            }
+            MemberResultPolicy.Outcome outcome = MemberResultPolicy.classify(jsonObject);
+            recordOutcome(outcome);
+            paceSleep();
+            if (MemberResultPolicy.isSuccessLike(outcome)) {
+                JSONObject data = jsonObject.optJSONObject("data");
+                JSONArray pointBallList = data == null ? null : data.optJSONArray("pointBallList");
                 if (pointBallList != null && pointBallList.length() > 0) {
                     batchReceivePointBall();
                 }
@@ -3577,5 +3698,125 @@ public class AntMember extends BaseAntMember {
     /** 权益列表：勾选顺序即整点秒杀顺序 */
     public SelectModelField getMemberPointExchangeBenefitList() {
         return memberPointExchangeBenefitList;
+    }
+
+    /** 许愿链路统一走会员闸门：节拍、轮内同 key 上限、每日预算与结果分级（102/终态由中央策略判定）。 */
+    private static String wishCampRpc(String key, java.util.function.Supplier<String> rpc) {
+        if (PACER.isStopped() || !GUARD.tryRequest("wishCamp", key, 24)
+                || !consumeBudget(MemberActionBudget.CAT_MEMBER_WISH)) {
+            Log.i(TAG, "积分许愿：请求被闸门拦下[" + key + "]，本轮结束");
+            return "";
+        }
+        String resp;
+        try {
+            resp = rpc.get();
+        } catch (Throwable t) {
+            recordOutcome(MemberResultPolicy.Outcome.RETRYABLE);
+            paceSleep();
+            Log.err(TAG, "wishCampRpc err[" + key + "]:", t);
+            return "";
+        }
+        try {
+            recordOutcome(MemberResultPolicy.classify(new JSONObject(resp)));
+        } catch (Throwable t) {
+            recordOutcome(MemberResultPolicy.Outcome.RETRYABLE);
+        }
+        paceSleep();
+        return resp;
+    }
+
+    /**
+     * 支付宝会员 · 积分许愿（wishCamp）。
+     * 抓包链路：batchDecide → playId；wishCampConsult → remainWishCount / wishPointCost / mainOrderId；
+     * 每次 wishCampWishMake 扣 30 积分、remainWishCount -1；每天 7 次（7→0）。
+     *
+     * <p>★ 该活动<b>不是所有账号都有</b>：没活动的账号 batchDecide 返回里没有 playId
+     * （或直接无 resultData）。这种情况按「今日无此活动」记 done 静默跳过，<b>不能</b>当作失败
+     * 反复重试，也不能因此打日志吓人。
+     */
+    private void runWishCamp() {
+        try {
+            if (Status.hasFlagToday("wishCamp::done")) {
+                return;
+            }
+            String playId;
+            String decideResp = wishCampRpc("batchDecide", AntMemberRpcCall::wishCampBatchDecide);
+            if (decideResp == null || decideResp.isEmpty()) {
+                // 无响应/超时属暂时故障，不能记 done，否则当天再不重试
+                Log.i(TAG, "积分许愿：batchDecide 无响应（网络/超时），本轮跳过，下一轮再试");
+                return;
+            }
+            {
+                JSONObject decideJo = new JSONObject(decideResp);
+                JSONObject rd = decideJo.optJSONObject("resultData");
+                playId = rd == null ? "" : rd.optString("playId", "");
+            }
+            if (playId == null || playId.isEmpty()) {
+                // 该账号没有积分许愿活动：记 done，当天不再探
+                Log.i(TAG, "积分许愿：当前账号无此活动（batchDecide 没拿到 playId），跳过");
+                Status.flagToday("wishCamp::done");
+                return;
+            }
+            boolean finished = false;
+            for (int i = 0; i < 8; i++) {
+                String consultResp = wishCampRpc("consult", () -> AntMemberRpcCall.wishCampConsult(playId));
+                if (consultResp == null || consultResp.isEmpty()) {
+                    Log.i(TAG, "积分许愿：consult 无响应（网络/超时），本轮结束，下一轮再试");
+                    break;
+                }
+                JSONObject consultJo = new JSONObject(consultResp);
+                JSONObject rd = consultJo.optJSONObject("resultData");
+                if (rd == null) {
+                    Log.i(TAG, "积分许愿：consult 无 resultData，结束");
+                    break;
+                }
+                int remain = rd.optInt("remainWishCount", 0);
+                JSONObject benefit = rd.optJSONObject("currentBenefitModel");
+                int costPoint = benefit == null ? 30 : benefit.optInt("wishPointCost", 30);
+                String mainOrderId = rd.optString("mainOrderId", "");
+                String benefitName = benefit == null ? "" : benefit.optString("benefitName", "");
+                if (remain <= 0) {
+                    Log.i(TAG, "积分许愿：今日次数已用完（remainWishCount=0）");
+                    finished = true;
+                    break;
+                }
+                if (mainOrderId.isEmpty()) {
+                    Log.i(TAG, "积分许愿：没有 mainOrderId，跳过");
+                    break;
+                }
+                String makeResp = wishCampRpc("wishMake", () -> AntMemberRpcCall.wishCampMake(playId, mainOrderId, costPoint));
+                if (makeResp == null || makeResp.isEmpty()) {
+                    Log.i(TAG, "积分许愿：wishCampWishMake 无响应（网络/超时），本轮结束，下一轮再试");
+                    break;
+                }
+                JSONObject makeJo = new JSONObject(makeResp);
+                JSONObject mrd = makeJo.optJSONObject("resultData");
+                boolean ok = "SUCCESS".equals(makeJo.optString("resultCode"));
+                if (ok && mrd != null) {
+                    int cur = mrd.optInt("currentWishCount", -1);
+                    int rm = mrd.optInt("remainWishCount", -1);
+                    Log.i(TAG, "积分许愿✅第" + (i + 1) + "次（扣" + costPoint + "积分，当前许愿数 " + cur + "，目标 " + benefitName + "）");
+                    if (rm == 0) {
+                        finished = true;
+                    }
+                } else {
+                    String desc = makeJo.optString("resultDesc", "");
+                    Log.i(TAG, "积分许愿❌ " + desc);
+                    break;
+                }
+                int interval = wishCampInterval == null ? 3000 : wishCampInterval.getValue();
+                if (interval < 2000) {
+                    interval = 2000;
+                }
+                TimeUtil.sleep(RandomUtil.nextInt(interval, interval + 1500));
+            }
+            if (finished) {
+                Status.flagToday("wishCamp::done");
+            } else {
+                Log.i(TAG, "积分许愿：本轮未确认做完（可能有失败/超时），下一轮会继续尝试");
+            }
+        } catch (Throwable th) {
+            Log.err(TAG, "runWishCamp err:", th);
+        }
     }
 }

@@ -11,9 +11,13 @@ import io.github.daqinshihuang.sesame.data.ModelFields;
 import io.github.daqinshihuang.sesame.data.ModelGroup;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.BooleanModelField;
 import io.github.daqinshihuang.sesame.data.task.ModelTask;
+import io.github.daqinshihuang.sesame.data.modelFieldExt.IntegerModelField;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.util.MessageUtil;
+import io.github.daqinshihuang.sesame.util.Status;
 import io.github.daqinshihuang.sesame.util.TimeUtil;
 import java.text.SimpleDateFormat;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.Locale;
 import org.json.JSONArray;
@@ -21,7 +25,15 @@ import org.json.JSONObject;
 
 public class OtherTask extends ModelTask {
     private static final String TAG = "OtherTask";
+    /** 赚工分按小时限流：任务列表每小时刷新，同一小时只做一轮 */
+    private static final String FLAG_JIAOFEI_HOUR = "OtherTask::jiaoFeiCardHour";
+    /** 当天已无待办（HOUR_DONE 哨兵值） */
+    private static final int HOUR_DONE = -1;
+
     private BooleanModelField haojiaWuyou;
+    /** 赚工分（职业权益中心 job-right-center）：签到 + 做任务拿工分 */
+    private BooleanModelField jiaoFeiCard;
+    private IntegerModelField jiaoFeiCardInterval;
 
     @Override
     public String getName() {
@@ -39,6 +51,10 @@ public class OtherTask extends ModelTask {
         BooleanModelField booleanModelField2 = new BooleanModelField("haojiaWuyou", "好家无忧卡", false);
         this.haojiaWuyou = booleanModelField2;
         modelFields.addField(booleanModelField2);
+        jiaoFeiCard = new BooleanModelField("jiaoFeiCard", "赚工分 | 签到+任务", false);
+        modelFields.addField(jiaoFeiCard);
+        jiaoFeiCardInterval = new IntegerModelField("jiaoFeiCardInterval", "赚工分 | 任务间隔(毫秒)", 15000, 0, 60000);
+        modelFields.addField(jiaoFeiCardInterval);
         return modelFields;
     }
 
@@ -50,8 +66,11 @@ public class OtherTask extends ModelTask {
     @Override
     public void run() {
         try {
-            if (this.haojiaWuyou.getValue().booleanValue()) {
+            if (this.haojiaWuyou != null && Boolean.TRUE.equals(this.haojiaWuyou.getValue())) {
                 runHaoJia();
+            }
+            if (this.jiaoFeiCard != null && Boolean.TRUE.equals(this.jiaoFeiCard.getValue())) {
+                runJiaoFeiCard();
             }
         } catch (Throwable th) {
             Log.i(TAG, "其他任务执行异常");
@@ -62,8 +81,18 @@ public class OtherTask extends ModelTask {
 
     private void runHaoJia() {
         Log.record("好家无忧卡开始执行");
+        OtherTaskRequestGate.beginRound();
         try {
-            JSONObject jSONObject = new JSONObject(HaoJiaRpcCall.querySignIn());
+            if (OtherTaskRequestGate.isStopped()) {
+                return;
+            }
+            // 闸门拒绝/接口空响应时 call() 返回空串：直接收工，不再 new JSONObject("") 抛异常
+            String signResp = HaoJiaRpcCall.querySignIn();
+            if (signResp == null || signResp.isEmpty()) {
+                Log.i(TAG, "好家无忧卡签到查询无响应，本轮跳过");
+                return;
+            }
+            JSONObject jSONObject = new JSONObject(signResp);
             JSONArray jSONArrayOptJSONArray = null;
             if (ok(jSONObject)) {
                 JSONObject jSONObjectComponent = component(jSONObject, "independent_component_sign_in_00966139_independent_component_sign_in_recall");
@@ -74,18 +103,29 @@ public class OtherTask extends ModelTask {
                     JSONObject jSONObjectOptJSONObject3 = jSONObjectOptJSONObject2 == null ? null : jSONObjectOptJSONObject2.optJSONObject("playSignInTemplateInfo");
                     String strOptString = jSONObjectOptJSONObject3 == null ? "" : jSONObjectOptJSONObject3.optString("code");
                     JSONArray jSONArrayOptJSONArray3 = jSONObjectOptJSONObject2 == null ? null : jSONObjectOptJSONObject2.optJSONArray("signInRecordInfoList");
-                    if (!strOptString.isEmpty() && !hasSignedToday(jSONArrayOptJSONArray3) && ok(new JSONObject(HaoJiaRpcCall.doSignIn(strOptString)))) {
+                    if (!strOptString.isEmpty() && !hasSignedToday(jSONArrayOptJSONArray3) && !OtherTaskRequestGate.isStopped() && ok(new JSONObject(HaoJiaRpcCall.doSignIn(strOptString)))) {
                         Log.record("好家无忧卡签到完成");
                     }
                 }
             }
-            JSONObject jSONObjectComponent2 = component(new JSONObject(HaoJiaRpcCall.queryTaskList()), "independent_component_task_reward_00793835_independent_component_task_reward_query");
+            if (OtherTaskRequestGate.isStopped()) {
+                return;
+            }
+            String taskResp = HaoJiaRpcCall.queryTaskList();
+            if (taskResp == null || taskResp.isEmpty()) {
+                Log.i(TAG, "好家无忧卡任务列表无响应，本轮跳过");
+                return;
+            }
+            JSONObject jSONObjectComponent2 = component(new JSONObject(taskResp), "independent_component_task_reward_00793835_independent_component_task_reward_query");
             JSONObject jSONObjectOptJSONObject4 = jSONObjectComponent2 == null ? null : jSONObjectComponent2.optJSONObject("content");
             if (jSONObjectOptJSONObject4 != null) {
                 jSONArrayOptJSONArray = jSONObjectOptJSONObject4.optJSONArray("playTaskOrderInfoList");
             }
             if (jSONArrayOptJSONArray != null) {
                 for (int i = 0; i < jSONArrayOptJSONArray.length(); i++) {
+                    if (OtherTaskRequestGate.isStopped()) {
+                        break;
+                    }
                     if (i > 0) {
                         sleep(1500 + (long) (Math.random() * 1000));
                     }
@@ -99,7 +139,7 @@ public class OtherTask extends ModelTask {
                             if (iOptInt > 0) {
                                 sleep(((long) iOptInt) * 1000);
                             }
-                            if (!strOptString3.isEmpty() && ok(new JSONObject(HaoJiaRpcCall.applyTask(strOptString3)))) {
+                            if (!strOptString3.isEmpty() && !OtherTaskRequestGate.isStopped() && ok(new JSONObject(HaoJiaRpcCall.applyTask(strOptString3)))) {
                                 Log.record("好家无忧卡完成任务 " + strOptString2);
                             }
                         }
@@ -140,6 +180,134 @@ public class OtherTask extends ModelTask {
     }
 
     private static void sleep(long millis) {
-        TimeUtil.sleep(millis);
+        OtherTaskRequestGate.pause(millis);
     }
+
+    /** 赚工分：签到 + 做任务拿工分（job-right-center）。按小时限流，任务列表每小时刷新。 */
+    private void runJiaoFeiCard() {
+        int currentHour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+        int lastHour = Status.getIntFlagToday(FLAG_JIAOFEI_HOUR);
+        if (lastHour == currentHour || lastHour == HOUR_DONE) {
+            return;
+        }
+        hitVerifyThisRound = false;
+        try {
+            OtherTaskRequestGate.beginRound();
+            String resp = OtherTaskRpcCall.jiaoFeiCardQueryTask();
+            if (resp == null || resp.isEmpty()) {
+                Log.i(TAG, "赚工分:查询无响应");
+                return;
+            }
+            JSONObject jo = new JSONObject(resp);
+            if (!MessageUtil.checkSuccess(jo)) {
+                return;
+            }
+            JSONObject res = component(jo, "independent_component_task_reward_01961455_independent_component_task_reward_query");
+            JSONObject content = res == null ? null : res.optJSONObject("content");
+            JSONArray taskList = content == null ? null : content.optJSONArray("playTaskOrderInfoList");
+            if (taskList == null) {
+                Log.i(TAG, "赚工分:无任务列表");
+                Status.setIntFlagToday(FLAG_JIAOFEI_HOUR, HOUR_DONE);
+                return;
+            }
+            int done = 0;
+            int pending = 0;
+            for (int i = 0; i < taskList.length(); i++) {
+                if (OtherTaskRequestGate.isStopped() || hitVerifyThisRound) {
+                    break;
+                }
+                JSONObject task = taskList.optJSONObject(i);
+                if (task == null) {
+                    continue;
+                }
+                String status = task.optString("taskStatus");
+                String advanceType = task.optString("advanceType");
+                String code = task.optString("code");
+                // finish=已完成；eventPush=事件推送型（不能主动提交）
+                if ("finish".equals(status) || "eventPush".equals(advanceType) || code.isEmpty()) {
+                    continue;
+                }
+                pending++;
+                if (doJiaoFeiCardTask(code)) {
+                    done++;
+                }
+                long gap = jiaoFeiCardInterval == null ? 15000L : jiaoFeiCardInterval.getValue();
+                if (gap > 0) {
+                    sleep(gap);
+                }
+            }
+            if (pending == 0) {
+                Log.other("赚工分🪙今日已全部完成");
+                Status.setIntFlagToday(FLAG_JIAOFEI_HOUR, HOUR_DONE);
+                return;
+            }
+            if (hitVerifyThisRound) {
+                // 撞到验证不写小时标记，下一轮重试
+                Log.other("赚工分🪙本轮完成" + done + "个任务（待办" + pending + "个）因验证中断");
+                return;
+            }
+            Log.other("赚工分🪙本轮完成" + done + "个任务（待办" + pending + "个）");
+            Status.setIntFlagToday(FLAG_JIAOFEI_HOUR, Calendar.getInstance().get(Calendar.HOUR_OF_DAY));
+        } catch (Throwable th) {
+            Log.err(TAG, "赚工分执行异常:", th);
+        }
+    }
+
+    /** 单个任务：apply 拿 recordNo → process 提交。返回是否真拿到工分。 */
+    private boolean doJiaoFeiCardTask(String code) {
+        try {
+            String applyResp = OtherTaskRpcCall.jiaoFeiCardApplyTask(code);
+            if (applyResp == null || applyResp.isEmpty()) {
+                return false;
+            }
+            JSONObject applyJo = new JSONObject(applyResp);
+            if (isNeedVerify(applyJo) || !MessageUtil.checkSuccess(applyJo)) {
+                return false;
+            }
+            JSONObject applyRes = component(applyJo, "independent_component_task_reward_01961455_independent_component_task_reward_apply");
+            JSONObject applyContent = applyRes == null ? null : applyRes.optJSONObject("content");
+            JSONObject claimed = applyContent == null ? null : applyContent.optJSONObject("claimedTask");
+            String recordNo = claimed == null ? "" : claimed.optString("recordNo");
+            if (recordNo.isEmpty()) {
+                return false;
+            }
+            String processResp = OtherTaskRpcCall.jiaoFeiCardProcessTask(code, recordNo);
+            if (processResp == null || processResp.isEmpty()) {
+                return false;
+            }
+            JSONObject processJo = new JSONObject(processResp);
+            if (isNeedVerify(processJo) || !MessageUtil.checkSuccess(processJo)) {
+                return false;
+            }
+            JSONObject processRes = component(processJo, "independent_component_task_reward_01961455_independent_component_task_reward_process");
+            JSONObject processContent = processRes == null ? null : processRes.optJSONObject("content");
+            JSONObject processed = processContent == null ? null : processContent.optJSONObject("processedTask");
+            JSONObject displayInfo = processed == null ? null : processed.optJSONObject("displayInfo");
+            if (displayInfo != null) {
+                Log.other("赚工分🪙[" + displayInfo.optString("activityName") + "]"
+                        + displayInfo.optString("activityValue") + displayInfo.optString("activitySubTitle"));
+            }
+            return true;
+        } catch (Throwable th) {
+            Log.err(TAG, "赚工分任务异常:", th);
+            return false;
+        }
+    }
+
+    /** 识别风控验证要求：命中立刻停，本轮不再继续打接口。 */
+    private boolean isNeedVerify(JSONObject jo) {
+        if (jo == null) {
+            return false;
+        }
+        String text = jo.toString();
+        if (text.contains("请进行验证") || text.contains("操作安全")) {
+            hitVerifyThisRound = true;
+            Log.other("赚工分⚠️触发风控验证，本轮中止，下轮再试");
+            return true;
+        }
+        return false;
+    }
+
+    /** 本轮是否撞到风控验证 */
+    private boolean hitVerifyThisRound = false;
 }

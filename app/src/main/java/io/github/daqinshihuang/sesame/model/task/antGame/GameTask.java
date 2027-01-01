@@ -1655,7 +1655,9 @@ public final class GameTask {
                     @Override
                     public void write(String content) {
                         if (budgetFile != null) {
-                            FileUtil.write2File(content, budgetFile);
+                            if (!FileUtil.write2File(content, budgetFile)) {
+                                io.github.daqinshihuang.sesame.util.Log.error("写盘失败: " + budgetFile.getAbsolutePath());
+                            }
                         }
                     }
                 }, key, System.currentTimeMillis());
@@ -1799,8 +1801,22 @@ public final class GameTask {
      * 第一步：登录获取 Token 并缓存
      */
     private String login() {
+        String authCode = AuthCodeHelper.getAuthCode(appId);
+        String token = postAslkLogin(authCode);
+        if (token != null && !token.isEmpty()) {
+            this.cachedToken = token;
+            this.cachedTokenUid = UserIdMap.getCurrentUid();
+            this.cachedTokenAt = System.currentTimeMillis();
+            // 登录是过程信息（每个游戏各自登录一次），进运行日志，不占「其他记录」
+            Log.record("登录成功✅Token已获取[" + title + "]");
+            return token;
+        }
+        return null;
+    }
+
+    /** aslk2018 登录请求：除换 token 外，玩家上线也会让厂商把已记账动作回传支付宝 */
+    private String postAslkLogin(String authCode) {
         try {
-            String authCode = AuthCodeHelper.getAuthCode(appId);
             // 小程序标记（紧邻的 alipayMiniMark 请求头）：新版本宿主类可能改名，
             // AlipayMiniMarkHelper 会多候选探测并用 DEX 扫描兜底，取不到时返回空串。
             String mark = AlipayMiniMarkHelper.getAlipayMiniMark(appId, version);
@@ -1808,10 +1824,8 @@ public final class GameTask {
 
             JSONObject bodyJson = new JSONObject();
             bodyJson.put("v", version);
-            // 注：authCode 在当前支付宝版本上必然为 null（AuthCodeHelper 自建实例未走宿主依赖注入，
-            // 其内部 facade 为 null 会抛 NPE），但实测游戏服并不校验该字段、登录仍能拿到 token；
-            // 真正生效的凭据是下面的 header「alipayMiniMark」。若将来出现登录失败，优先怀疑这里。
-            bodyJson.put("code", authCode);
+            // 登录凭据是下方 header 的 alipayMiniMark，游戏服不校验 body 内 code
+            bodyJson.put("code", authCode == null ? "" : authCode);
             bodyJson.put("pf", "zfb");
             bodyJson.put("reqId", reqId);
             bodyJson.put("gid", gid);
@@ -1876,6 +1890,24 @@ public final class GameTask {
         return null;
     }
 
+    /** 动作上报后补发一次上线请求，触发厂商同步已记账的动作进度到支付宝。 */
+    private void triggerAslkOnline() {
+        if (!acquireReportSlot()) {
+            return;
+        }
+        try {
+            String token = postAslkLogin(AuthCodeHelper.getAuthCode(appId));
+            boolean ok = token != null && !token.isEmpty();
+            PACER.record(appId, ok ? GameReportResultPolicy.Outcome.SUCCESS
+                    : GameReportResultPolicy.Outcome.UNKNOWN, System.currentTimeMillis());
+            if (ok) {
+                Log.i("游戏上线🔄[" + title + "]");
+            }
+        } catch (Throwable t) {
+            PACER.record(appId, GameReportResultPolicy.Outcome.NETWORK, System.currentTimeMillis());
+        }
+    }
+
     /**
      * 取 Token：窗口内复用，缓存为空或已过窗口才重新登录。
      * <p>同一游戏一轮内可能上报多次（金豆乐园会连续多次 {@code reportSync}），原先每次都 login，
@@ -1934,7 +1966,8 @@ public final class GameTask {
                 }
                 long now = System.currentTimeMillis();
                 if (!budget().tryConsume(appId, now)) {
-                    Log.record("任务流程⚠️今日上报已达上限[" + title + "]，提前结束");
+                    // 区分单游戏与全局上限：原来两种情况打印同一句，无法判断是谁把额度吃光
+                    Log.record("任务流程⚠️今日上报已达上限[" + title + "]：" + budget().denyReason(appId, now) + "，提前结束");
                     break;
                 }
                 long wait = budget().delayBefore(appId, now);
@@ -2040,6 +2073,9 @@ public final class GameTask {
                     break;
                 }
             }
+        }
+        if (successfulReports > 0) {
+            triggerAslkOnline();
         }
         return successfulReports;
     }

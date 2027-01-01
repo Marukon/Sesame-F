@@ -15,6 +15,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import io.github.daqinshihuang.sesame.model.task.antForest.AntForestRpcCall;
+import io.github.daqinshihuang.sesame.model.task.goldenbeans.GoldenBeansRequestGate;
 import io.github.daqinshihuang.sesame.model.task.antGame.GameTask;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.MessageUtil;
@@ -142,6 +143,7 @@ public class GoldenBean {
      */
     public void run(boolean goldenBeansTask, Set<String> GoldenBeansTaskList, boolean GoldenBeansGameCenter, boolean doExchange, int reserveManure, int dailyManureLimit) {
 
+        GoldenBeansRequestGate.beginRound();
         try {
             String indexStr = GoldenBeanRpcCall.index();
             JSONObject index = new JSONObject(indexStr);
@@ -1058,7 +1060,7 @@ public class GoldenBean {
         Status.flagToday("GoldenBean::chouchoule_game_" + taskType);
         // d3games 系 S2S 即时落账；轮询 4 轮，FINISHED 即领奖
         for (int round = 1; round <= 4; round++) {
-            TimeUtil.sleep(3000);
+            GoldenBeansRequestGate.pause(3000);
             String status = queryChouchouleStatus(taskType);
             Log.farm("抽抽乐🔄[" + title + "]回查第" + round + "轮 状态=" + status);
             if ("FINISHED".equals(status) || "TO_RECEIVE".equals(status) || "COMPLETED".equals(status)) {
@@ -1146,7 +1148,7 @@ public class GoldenBean {
                     } else {
                         Log.farm("抽抽乐🎁领取[" + title + "]失败：" + award.optString("desc", brief(award.toString())));
                     }
-                    TimeUtil.sleep(500);
+                    GoldenBeansRequestGate.pause(500);
                 }
             }
         } catch (Throwable t) {
@@ -1293,12 +1295,24 @@ public class GoldenBean {
     /**
      * 按给定机会数循环砸蛋，日志口径与 gameCenter(index) 保持一致。
      */
+    /** 当日已确认砸蛋活动未开放（服务端 2600000010）：不再逐轮请求。 */
+    private static volatile String drawMissingDay = "";
+
     private static void smashGameCenter(int rights) throws Exception {
+        // 当日已确认砸蛋活动未开放：不再逐轮请求
+        if (TimeUtil.getDateStr().equals(drawMissingDay)) {
+            return;
+        }
         // 轮次上限保护：服务端quotaCanUse不递减时避免死循环
         int guard = rights + 5;
         while (rights > 0 && guard-- > 0) {
             String resp = GoldenBeanRpcCall.drawGameCenterAward(1);
             JSONObject jo = new JSONObject(resp);
+            if (isDrawActivityMissing(jo)) {
+                drawMissingDay = TimeUtil.getDateStr();
+                Log.farm("砸蛋活动未开放，今日跳过");
+                return;
+            }
             if (MessageUtil.checkResultCode(TAG, jo)) {
                 int drawGot = 0;
                 JSONArray awardList = jo.optJSONArray("gameCenterDrawAwardList");
@@ -1319,6 +1333,16 @@ public class GoldenBean {
                 rights--;
             }
         }
+    }
+
+    /** 抽奖活动未开放 / 不存在：当日不再请求。 */
+    private static boolean isDrawActivityMissing(JSONObject jo) {
+        if (jo == null) {
+            return false;
+        }
+        return "2600000010".equals(jo.optString("code"))
+                || jo.optString("desc").contains("抽奖活动不存在")
+                || jo.optString("resultMessage").contains("抽奖活动不存在");
     }
 
     /**
@@ -1470,7 +1494,7 @@ public class GoldenBean {
     }
 
     private static void sleep(long millis) {
-        TimeUtil.sleep(millis);
+        GoldenBeansRequestGate.pause((int) millis);
     }
 
     /**

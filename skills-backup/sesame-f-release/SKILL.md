@@ -8,6 +8,17 @@ description: Builds, signs, tags and releases the Sesame-F Android APK via GitHu
 End-to-end recipe for cutting a signed Sesame-F release and verifying the produced APK.
 Project root: `/workspace/Sesame-F`. Package: `io.github.daqinshihuang.sesame`. App label: `芝麻粒-F`.
 
+## 0. Read the local records first
+
+Every new session starts by reading these two local files instead of trusting memory:
+
+- `/workspace/.local-guard/发版台账.md` — what was released, hashes, site/backup results;
+- `/workspace/.local-guard/对话记录/<latest date>.md` — last Q&A and the user's decisions.
+
+After a successful release, append one row to the ledger. After each Q&A round, append to that day's transcript.
+Both files stay local and never enter the repo.
+
+
 ## 1. Sandbox build environment (persisted paths)
 
 The sandbox periodically resets `/opt` and `/root`, so keep caches under `/workspace`:
@@ -111,6 +122,17 @@ and overwrite the 4 secrets (see §5), then `gh run rerun`.
 
 ## 4. Authentication & push (sandbox pitfalls)
 
+- **Device code is the only working auth path when `gh` is not logged in** (verified): POST
+  `https://github.com/login/device/code` with `client_id=178c6fc778ccc68e1d6a` (GitHub CLI) and
+  `scope=repo`, show the returned `user_code` to the user, they enter it at
+  `https://github.com/login/device`, then poll
+  `https://github.com/login/oauth/access_token` (`grant_type=urn:ietf:params:oauth:grant-type:device_code`)
+  every 5s until `access_token` appears. Codes expire in 15 minutes.
+- A `scope=repo`-only token **fails** `gh auth login --with-token` with
+  `missing required scope 'read:org'`. Persist it for `git` instead:
+  write `https://x-access-token:<TOKEN>@github.com` into `~/.git-credentials` (chmod 600) and set
+  `git config --global credential.helper store`; `git push origin main` then works unattended.
+  The token lives there across sessions — revoke it in GitHub settings if it ever leaks.
 - `gh auth login -h github.com -p https -w -s repo,workflow` (device flow).
   The older `--skip-ssh-key` flag is **not** supported in this gh version; pipe `y` if prompted.
 - After login run `gh auth setup-git` so `git` uses the `gh` credential helper — this
@@ -120,6 +142,7 @@ and overwrite the 4 secrets (see §5), then `gh run rerun`.
 - In this sandbox prefix GitHub commands with
   `export GH_CONFIG_DIR=/workspace/.gh-config HTTPS_PROXY=http://127.0.0.1:18080`
   and push with `git -c credential.helper='!gh auth git-credential' push origin main`.
+  (Not needed when `~/.git-credentials` exists: plain network access to github.com works.)
 - Commit identity is explicit:
   `git -c user.name='trae-solo-agent' -c user.email='solo-agent@trae.ai' commit -am "..."`.
 
@@ -215,6 +238,13 @@ PY
 - **默认发布正式版**：创建 Release 时不要加 `--prerelease`，也不要事后改成 prerelease；
   只有用户明确说「测试版 / 预发布」时才加。发布后核对：
   `gh release view vX.Y.Z --json isDraft,isPrerelease` → 两者都为 `false`。
+- **发版必须四件事一起做完，缺一件不算发完**（用户长期规则，不许漏、不许等提醒）：
+  1. GitHub 正式版 Release（`vX.Y.Z`，非 prerelease）；
+  2. 更新源码快照站 `37rn0dh5jmpikppd6fm`（`Sesame-F-source-main-<短提交>.zip`）；
+  3. 更新源码/资料/签名 APK 站 `37rjmojsmme5aq9fy57`；
+  4. 备份技能、脚本等关键资产：先把 `/workspace/.trae/skills/*/SKILL.md` 覆盖到仓库
+     `skills-backup/<技能名>/SKILL.md`，再跑 `scripts/backup-sesame.sh` 生成整仓灾备。
+     只发 Release 不更新站点、不备份技能，等于发布没做完。
 - **Release 标题必须是 `芝麻粒-F X.Y.Z`**（CI 依据版本自动设置，不要加「正式版」等后缀）。
 - **`versionCode` 自动递增** = `git rev-list --count HEAD`（每次提交 +1），覆盖安装要求同证书且更高。
 - **签名证书基线（跨版本必须一致）**：

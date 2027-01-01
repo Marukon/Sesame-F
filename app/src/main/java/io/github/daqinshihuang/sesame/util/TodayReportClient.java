@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import io.github.daqinshihuang.sesame.BuildConfig;
 import io.github.daqinshihuang.sesame.ui.HostBridge;
 
 /**
@@ -30,7 +31,7 @@ import io.github.daqinshihuang.sesame.ui.HostBridge;
 public final class TodayReportClient {
 
     /** 候选端口：与宿主 ModuleHttpServerManager 的首选/备用保持一致 */
-    private static final int[] PORT_CANDIDATES = {8080, 18081, 18082};
+    private static final int[] PORT_CANDIDATES = {8080, 18081, 18082, 18083, 18084, 18085};
     /** 响应上限：快照只有几 KB，留足余量但防止异常响应撑爆内存 */
     private static final int MAX_BODY = 512 * 1024;
 
@@ -41,6 +42,8 @@ public final class TodayReportClient {
     public static final class Report {
         public long generatedAt;
         public String version = "";
+        /** 应答方包名：用于确认应答来自本应用，空串表示旧版宿主未上报 */
+        public String app = "";
         public String uid = "";
         public boolean online = true;
         public boolean suspended;
@@ -53,6 +56,22 @@ public final class TodayReportClient {
         public int energyToday = -1;
         public final List<Module> modules = new ArrayList<>();
         public final List<Cooldown> cooldowns = new ArrayList<>();
+        /** 当日按耗时倒序的模块统计；宿主未上报时为空 */
+        public final List<ModuleStat> moduleStats = new ArrayList<>();
+    }
+
+    /** 单个模块的当日累计：轮数、结果、耗时与受限/风控次数 */
+    public static final class ModuleStat {
+        public String name = "";
+        public int runs;
+        public int done;
+        public int failed;
+        public int cancelled;
+        public int restricted;
+        public int risk;
+        public long totalMs;
+        public long maxMs;
+        public long avgMs;
     }
 
     /** 单个模块最近一次执行 */
@@ -119,7 +138,13 @@ public final class TodayReportClient {
                     continue;
                 }
                 String body = new String(FileUtil.readAllBytes(connection.getInputStream(), MAX_BODY), "UTF-8");
-                return parse(body);
+                Report report = parse(body);
+                // 端口上应答的不是本应用（同一端口可能被其它服务占用）：丢弃这份数据，换下一个
+                if (!report.app.isEmpty() && !report.app.equals(BuildConfig.APPLICATION_ID)) {
+                    last = new IllegalStateException("端口 " + port + " 的应答不是本应用：" + report.app);
+                    continue;
+                }
+                return report;
             } catch (SecurityException se) {
                 throw se;
             } catch (Throwable t) {
@@ -201,6 +226,7 @@ public final class TodayReportClient {
         Report report = new Report();
         report.generatedAt = root.optLong("generatedAt", 0L);
         report.version = root.optString("version", "");
+        report.app = root.optString("app", "");
         report.uid = root.optString("uid", "");
         report.online = root.optBoolean("online", true);
 
@@ -288,6 +314,28 @@ public final class TodayReportClient {
         JSONObject counters = root.optJSONObject("counters");
         report.gameTaskToday = counters == null ? 0 : counters.optInt("gameTaskToday", 0);
         report.energyToday = counters == null ? -1 : counters.optInt("energyToday", -1);
+
+        JSONArray moduleStats = root.optJSONArray("moduleStats");
+        if (moduleStats != null) {
+            for (int i = 0; i < moduleStats.length(); i++) {
+                JSONObject item = moduleStats.optJSONObject(i);
+                if (item == null) {
+                    continue;
+                }
+                ModuleStat stat = new ModuleStat();
+                stat.name = item.optString("name", "");
+                stat.runs = item.optInt("runs", 0);
+                stat.done = item.optInt("done", 0);
+                stat.failed = item.optInt("failed", 0);
+                stat.cancelled = item.optInt("cancelled", 0);
+                stat.restricted = item.optInt("restricted", 0);
+                stat.risk = item.optInt("risk", 0);
+                stat.totalMs = item.optLong("totalMs", 0L);
+                stat.maxMs = item.optLong("maxMs", 0L);
+                stat.avgMs = item.optLong("avgMs", 0L);
+                report.moduleStats.add(stat);
+            }
+        }
         return report;
     }
 }

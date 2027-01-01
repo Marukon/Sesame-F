@@ -4,6 +4,7 @@ import static io.github.daqinshihuang.sesame.model.normal.base.BaseModel.taskRpc
 
 import io.github.daqinshihuang.sesame.util.FileUtil;
 import io.github.daqinshihuang.sesame.util.HostCrashReporter;
+import io.github.daqinshihuang.sesame.util.JankTrace;
 import io.github.daqinshihuang.sesame.util.ServerGuard;
 import io.github.daqinshihuang.sesame.util.Status;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
@@ -16,6 +17,7 @@ import io.github.daqinshihuang.sesame.model.normal.base.BaseModel;
 import io.github.daqinshihuang.sesame.model.task.friend.FriendOperationBus;
 import io.github.daqinshihuang.sesame.rpc.RpcStats;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.util.ModuleStats;
 import io.github.daqinshihuang.sesame.util.NotificationUtil;
 import io.github.daqinshihuang.sesame.util.RunGeneration;
 import io.github.daqinshihuang.sesame.util.StringUtil;
@@ -27,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -49,6 +52,8 @@ public abstract class ModelTask extends Model {
         volatile Thread thread;
         /** 线程是否已经起来过（起来过又退出才算结束） */
         volatile boolean started;
+        /** 本轮是否持有全局并发闸门槽位：启动成功由 mainRunnable 收尾归还，未启动由派发方归还 */
+        volatile boolean holdSlot;
 
         TaskRun(long generation) {
             this.generation = generation;
@@ -67,6 +72,9 @@ public abstract class ModelTask extends Model {
 
     /** 执行槽（只限本实例；重载后是新对象，跨实例靠代际令牌在检查点退出）：抢不到即放弃，不用实例锁 */
     private final AtomicBoolean running = new AtomicBoolean(false);
+
+    /** 「上一代未退出」日志节流时间戳：调度每 500ms 重试一次，只在 60 秒内记首条 */
+    private volatile long lastStaleSkipLogAt = 0L;
 
     private static final int MODEL_COUNT = Math.max(getModelArray().length, 1);
 
@@ -108,6 +116,64 @@ public abstract class ModelTask extends Model {
         MAIN_THREAD_POOL.allowCoreThreadTimeOut(true);
     }
 
+    /**
+     * 异步模型任务的同时运行上限改由 {@link ConcurrencyGate} 管理：
+     * 默认 2，可在「配置-功能-线程数」里填 2-8，改完立即生效（下一轮派发按新值放行）。
+     * <p>仍保留 2 这个保守默认值：3.9.0 曾把六路同时拉起，基座单点故障被放大成
+     * 全进程卡死 → ANR → 被杀 → 重启风暴。
+     */
+    private static final int DEFAULT_CONCURRENT_TASKS = ConcurrencyGate.DEFAULT;
+
+    /**
+     * 获取一个并发槽位。代际作废立即放弃（避免停止后派发线程还被闸门挂着）。
+     *
+     * @return true=拿到槽位（此后归还责任见 {@link TaskRun#holdSlot} 注释）
+     */
+    private static boolean acquireTaskSlot() {
+        while (!RunGeneration.isStale()) {
+            // 每秒最多读一次公共配置，线程数改完最多 1 秒后对派发生效
+            ConcurrencyGate.refreshFromConfig();
+            try {
+                if (ConcurrencyGate.tryAcquire(500L)) {
+                    return true;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 启动屏障（排查报告 P1-5）：RPC 桥未就绪前不派发任何任务，最多等 8 秒。
+     * <p>屏障期间 initHandler 尚未把桥挂全局，此时派发等于让所有模块在
+     * 「第一个请求必然失败/挂起」的窗口里起跑；等桥就绪后再派发，
+     * 未就绪的 MTOP 模块还会被各自的短路闸门兜底。
+     */
+    private static void awaitRpcReadyBarrier() {
+        long deadline = System.currentTimeMillis() + 8_000L;
+        boolean logged = false;
+        while (!io.github.daqinshihuang.sesame.hook.ApplicationHook.isRpcBridgeReady()
+                && System.currentTimeMillis() < deadline && !RunGeneration.isStale()) {
+            if (!logged) {
+                logged = true;
+                Log.record("启动屏障⏳ RPC基座未就绪，暂缓派发本轮任务(最多等待8秒)");
+            }
+            try {
+                Thread.sleep(300L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        if (logged) {
+            Log.record(io.github.daqinshihuang.sesame.hook.ApplicationHook.isRpcBridgeReady()
+                    ? "启动屏障✅ RPC基座已就绪，继续派发本轮"
+                    : "启动屏障⏹ 等待超时，仍派发本轮(未就绪模块将自行短路跳过)");
+        }
+    }
+
     private final Map<String, ChildModelTask> childTaskMap = new ConcurrentHashMap<>();
 
     private ChildTaskExecutor childTaskExecutor;
@@ -124,6 +190,9 @@ public abstract class ModelTask extends Model {
             long myGen = run == null ? task.generation : run.generation;
             run.thread = Thread.currentThread();
             run.started = true;
+            // 单模块执行超时兜底：正常模块几十秒到几分钟，真卡在某个不返回的调用时
+            // 以往会一直占着执行槽（实测海洋卡过整 1 小时，期间整轮都没法继续）
+            scheduleRoundWatchdog(task, run, myGen);
             // 绑定本代令牌：本线程的 sleep / RPC 入口据此感知作废
             RunGeneration prevGen = RunGeneration.bind(myGen, () -> task.generation);
             // 绑定本线程的账号简称：切号后全局简称会变成新账号，
@@ -139,8 +208,9 @@ public abstract class ModelTask extends Model {
             HostCrashReporter.noteLastModule(group == null ? null : group.getCode());
             Log.record("执行开始-" + task.getName());
             Log.startModuleLogCount();
+            // 卡顿归因：标记当前后台动作，开关关闭时是空方法
+            JankTrace.mark(task.getName());
             Log.resetUnresolved();
-            long startAt = System.currentTimeMillis();
             // 今日台账：绑定本轮实例，子任务与手工作线程只写入各自账号的这一轮
             TodayLedger.Entry ledgerEntry = TodayLedger.start(task.getName());
             TodayLedger.Scope ledgerScope = TodayLedger.bind(ledgerEntry);
@@ -148,6 +218,9 @@ public abstract class ModelTask extends Model {
             String ledgerReason = "";
             // 耗时埋点：开启本模块 RPC 统计会话（仅计数，不影响请求行为）
             RpcStats.Session rpcSession = RpcStats.begin(task.getName());
+            // 净耗时起点：紧贴 run()，上面的派发/登记与下面的收尾都不计入
+            long startNs = System.nanoTime();
+            TimeUtil.WaitScope waitScope = TimeUtil.beginWaitScope();
             try {
                 task.run();
             } catch (TaskCancelledException e) {
@@ -161,12 +234,22 @@ public abstract class ModelTask extends Model {
                 ledgerReason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 Log.printStackTrace(e);
             } finally {
+                JankTrace.clear();
+                // 净耗时：墙钟 - 主动等待（节流/轮次间隔/固定停留），且不含下面这些收尾动作。
+                // 用 nanoTime 单调时钟，用户改系统时间或校时不会让耗时变成负数/离谱大值。
+                long elapsedMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
+                long waitedMs = TimeUtil.endWaitScope(waitScope);
+                long netMs = Math.max(0L, elapsedMs - waitedMs);
+                // 中断/失败的一轮没有完整业务逻辑，台账里不写耗时，今日概览就不会显示误导性的时长
+                long ledgerCostMs = TodayLedger.DONE.equals(ledgerState) ? netMs : 0L;
                 // 先取本轮操作条数与「是否仍有待完成/待领取」再写台账：
                 // 「1 秒跑完但一条操作都没有」和「跑完还有待领」都要能在今日概览里看见
                 int actions = Log.stopModuleLogCount();
                 boolean unresolved = Log.isUnresolved();
                 TodayLedger.finish(ledgerEntry, ledgerState,
-                        System.currentTimeMillis() - startAt, ledgerReason, actions, unresolved);
+                        ledgerCostMs, ledgerReason, actions, unresolved);
+                // 当日累计：轮数、结果与净耗时（台账只留最近一轮，这里留全天）
+                ModuleStats.record(task.getName(), ledgerState, ledgerCostMs);
                 ledgerScope.close();
                 // 作废期间被静音的错误日志条数一并报告，避免真故障无声丢失
                 int dropped = Log.takeDroppedStaleLogCount();
@@ -180,7 +263,7 @@ public abstract class ModelTask extends Model {
                 Log.moduleSummary(task.getName()
                         + (unresolved ? "⏳仍有待完成或待领取任务"
                         : (actions == 0 ? "✅本轮无操作" : "✅本轮完成")));
-                Log.record("执行结束-" + task.getName() + "，耗时" + formatCost(System.currentTimeMillis() - startAt));
+                Log.record(endLine(task.getName(), ledgerState, ledgerReason, actions, unresolved, netMs, waitedMs));
                 // 耗时埋点：调试日志开启时输出本模块 RPC 次数/累计耗时，供后续优化定位慢模块
                 if (Boolean.TRUE.equals(io.github.daqinshihuang.sesame.data.AppConfig.INSTANCE.getEnableDebugLog())) {
                     Log.record("⏱️" + task.getName() + "：RPC " + rpcSession.count + "次，累计"
@@ -191,7 +274,19 @@ public abstract class ModelTask extends Model {
                 Log.endModule(prevModule);
                 // 身份化移除：只删本代登记的那条，避免旧代收尾误删新一代条目
                 MAIN_TASK_MAP.remove(task, run);
-                task.running.set(false);
+                // 身份化复位：被看门狗强制接管后旧代才收尾时，不能把新一代的槽清掉
+                if (task.startRun == run) {
+                    task.running.set(false);
+                }
+                // 归还全局并发闸门槽位：本任务已结束，下一个排队的模型可以起跑（排查报告 P1-5）
+                if (run != null && run.holdSlot) {
+                    run.holdSlot = false;
+                    ConcurrencyGate.release();
+                }
+                // 本轮最后一个模块收尾：写一行耗时 TOP 与失败/受限/风控合计，供整轮复盘
+                if (!ModelTask.isAnyTaskRunning()) {
+                    ModuleStats.logRoundSummary();
+                }
                 NotificationUtil.trackTaskEnd(task.getName());
                 // 云备份：本轮任务全部跑完后自动补一次备份（内部会再等 90 秒确认真的空闲）
                 io.github.daqinshihuang.sesame.hook.ApplicationHook.scheduleCloudBackupAfterTasks();
@@ -200,6 +295,24 @@ public abstract class ModelTask extends Model {
         }
 
     };
+
+    /**
+     * 模块收尾行：把「跳过（原因）」和「耗时」分开写。
+     * <p>原来无条件输出 {@code 执行结束-X，耗时N秒}：没跑业务的一轮（中断/无操作）也被报成耗时多久，
+     * 分不清是「跳过」还是「真的执行了这么久」。现在只有真正跑过业务的一轮才报耗时，
+     * 且耗时为净业务时间；等待超过 1 秒时附带「含等待」，让净耗时与墙钟的差额一眼可见。
+     */
+    static String endLine(String name, String state, String reason, int actions, boolean unresolved,
+                          long netMs, long waitedMs) {
+        if (!TodayLedger.DONE.equals(state)) {
+            return "执行结束-" + name + "，跳过#" + (StringUtil.isEmpty(reason) ? "本轮中断" : reason);
+        }
+        if (actions == 0 && !unresolved) {
+            return "执行结束-" + name + "，跳过#本轮无操作";
+        }
+        return "执行结束-" + name + "，耗时" + formatCost(netMs)
+                + (waitedMs >= 1000L ? "#其中等待" + formatCost(waitedMs) + "未计入" : "");
+    }
 
     /**
      * 把毫秒耗时格式化成「分秒」，比裸毫秒直观看得懂：
@@ -321,11 +434,63 @@ public abstract class ModelTask extends Model {
         return running.get();
     }
 
+    /** 单模块最长执行时间：超过即视为卡死，作废本代让整轮继续 */
+    private static final long MODULE_RUN_TIMEOUT_MS = 30L * 60_000L;
+    /** 作废后留给旧线程的收尾时间，仍不退出就强复位执行槽 */
+    private static final long MODULE_RUN_FORCE_MS = 60_000L;
+    private static final java.util.concurrent.ScheduledExecutorService ROUND_WATCHDOG =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread thread = new Thread(r, "Sesame-RoundWatchdog");
+                thread.setDaemon(true);
+                return thread;
+            });
+
+    private static void scheduleRoundWatchdog(ModelTask task, TaskRun run, long myGen) {
+        try {
+            ROUND_WATCHDOG.schedule(() -> abortStuckRound(task, run, myGen),
+                    MODULE_RUN_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 到点仍在跑同一代：作废旧代（递增代际 + interrupt），它会在下一个检查点退出 */
+    private static void abortStuckRound(ModelTask task, TaskRun run, long myGen) {
+        try {
+            if (!task.running.get() || task.startRun != run || task.generation != myGen) {
+                return;
+            }
+            Log.record(task.getName() + "⏰单模块执行超过" + (MODULE_RUN_TIMEOUT_MS / 60_000L)
+                    + "分钟，作废本轮让后续任务继续（疑似卡在某个不返回的请求）");
+            task.stopTask();
+            ROUND_WATCHDOG.schedule(() -> forceReleaseStuck(task, run),
+                    MODULE_RUN_FORCE_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 作废后仍不退出：强复位执行槽，下一轮才能启动（旧线程下次检查点时自行结束） */
+    private static void forceReleaseStuck(ModelTask task, TaskRun run) {
+        try {
+            if (!task.running.get() || task.startRun != run) {
+                return;
+            }
+            Log.record(task.getName() + "⏰上一代仍未退出，强制释放执行槽让下一轮接管");
+            MAIN_TASK_MAP.remove(task, run);
+            task.running.set(false);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private boolean waitForIdle(long timeoutMs) {
         long deadline = System.currentTimeMillis() + timeoutMs;
+        // 指数退避：短等待时更快响应，长等待时减少空转唤醒次数，空闲期更省电
+        long sleepMs = 10L;
         while (running.get() && System.currentTimeMillis() < deadline) {
             try {
-                Thread.sleep(50L);
+                Thread.sleep(sleepMs);
+                if (sleepMs < 50L) {
+                    sleepMs = Math.min(50L, sleepMs * 2L);
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
@@ -340,6 +505,17 @@ public abstract class ModelTask extends Model {
      * <p>抢槽在本方法内完成，故返回值如实反映「是否真的开始跑」：抢不到返回 false。
      */
     public Boolean startTask(Boolean force) {
+        return startTask(force, false);
+    }
+
+    /**
+     * 带并发槽位的启动变体（供 startAllTask 派发方使用）。
+     * <p>槽位所有权契约：{@code holdSlot=true} 且启动成功时，归还责任随
+     * {@code TaskRun.holdSlot} 交给 mainRunnable 的 finally；返回 false 或抛异常时
+     * 槽未被任务接管，由派发方归还（派发方 finally 中 {@code !started} 分支）。
+     * 手动执行/分组执行等其它入口传 false，不参与全局闸门。
+     */
+    Boolean startTask(Boolean force, boolean holdSlot) {
         if (force) {
             stopTask();
             if (!waitForIdle(3000L)) {
@@ -366,12 +542,21 @@ public abstract class ModelTask extends Model {
         }
         if (!running.compareAndSet(false, true)) {
             TodayLedger.skip(getName(), "上一轮尚未结束");
-            Log.record(getName() + "⏭本实例上一代未退出，本轮跳过");
+            // 上一轮没退出时，调度器每 500ms 会再试一次；逐条落盘会刷掉整屏日志（实测一小时上百条），
+            // 这里只保留每 60 秒一条，仍是「卡住了」的信号但不再淹没其它记录
+            long now = System.currentTimeMillis();
+            if (now - lastStaleSkipLogAt >= 60_000L) {
+                lastStaleSkipLogAt = now;
+                Log.record(getName() + "⏭本实例上一代未退出，本轮跳过");
+            }
             return false;
         }
         // 同步登记：线程池是异步的，若等到线程真正跑起来才登记，
         // 「本轮是否已结束」会在这段空窗里误判为已结束（切号就会切在半路上）
         TaskRun run = new TaskRun(generation);
+        // 槽位所有权自此交给本任务：启动成功由 mainRunnable 归还；提交失败不会走到这里，
+        // 由派发方按「startTask 返回 false/抛异常」归还（holdSlot 尚未被消费）
+        run.holdSlot = holdSlot && !isSync();
         startRun = run;
         MAIN_TASK_MAP.put(this, run);
         try {
@@ -458,6 +643,8 @@ public abstract class ModelTask extends Model {
         NotificationUtil.startRound();
         // 每轮开始重置受限/风控跳过态：上一轮检测到封禁或风控冷却，不影响下一轮重新尝试
         io.github.daqinshihuang.sesame.model.base.TaskCommon.resetRestrictions();
+        // 启动屏障：RPC 桥未就绪前不派发任务（排查报告 P1-5）
+        awaitRpcReadyBarrier();
         // 自动触发备份配置文件
         if (!Status.hasFlagToday("Config::backup")) {
             FileUtil.backupConfigV2WithRolling(UserIdMap.getCurrentUid());
@@ -467,6 +654,8 @@ public abstract class ModelTask extends Model {
         taskRpcRequest();
         // 本轮开始：派发期间一律视为「本轮未完成」，直到最后一个模型起跑完
         roundDispatching.incrementAndGet();
+        // 每轮把当前执行强度与并发线程留档：出问题时能对上当时的设置
+        Log.record("本轮设置｜" + io.github.daqinshihuang.sesame.data.StressHint.current());
         try {
             for (Model model : getModelArray()) {
                 // 已停止就不再启动后续模型，否则 MAIN_TASK 会把整轮跑完
@@ -477,10 +666,20 @@ public abstract class ModelTask extends Model {
                 if (model != null) {
                     if (ModelType.TASK == model.getType()) {
                         ModelTask task = (ModelTask) model;
-                        // 逐模型兜底：某个模型启动时的未知异常（配置字段/钩子类缺失等）
-                        // 只跳过它自己，不能让整轮派发中断、后面的模型全部不跑。
+                        // 并发闸门（排查报告 P1-5）：异步模型同时运行 ≤ MAX_CONCURRENT_TASKS，
+                        // 等待槽位期间代际作废即放弃，避免停止后派发线程还被闸门挂着
+                        boolean slotHeld = false;
+                        if (!task.isSync()) {
+                            slotHeld = acquireTaskSlot();
+                            if (!slotHeld) {
+                                Log.record("⏹已停止，本轮不再启动后续任务");
+                                return;
+                            }
+                        }
+                        boolean started = false;
                         try {
-                            if (task.startTask(force) && !task.isSync()) {
+                            started = task.startTask(force, slotHeld);
+                            if (started && !task.isSync()) {
                                 // 同步任务返回时已经跑完，不再追加等待；异步提交之间保留短暂限流
                                 try {
                                     TimeUtil.sleep(DISPATCH_INTERVAL_MS
@@ -491,6 +690,12 @@ public abstract class ModelTask extends Model {
                             }
                         } catch (Throwable t) {
                             Log.err("ModelTask", "启动失败:" + task.getName(), t);
+                        } finally {
+                            // startTask 返回 false（任务未启动，槽未被接管）时由派发方归还；
+                            // 启动成功时归还需要责任随 TaskRun.holdSlot 交给 mainRunnable 的 finally
+                            if (slotHeld && !started) {
+                                ConcurrencyGate.release();
+                            }
                         }
                     }
                 }

@@ -24,6 +24,8 @@ public final class HostBridge {
     private static final String HOST_PACKAGE = "com.eg.android.AlipayGphone";
     private static final String ACTION_PAIR_REQUEST = HOST_PACKAGE + ".sesame_f.pair.request";
     private static final String ACTION_PAIR_RESULT = BuildConfig.APPLICATION_ID + ".pair.result";
+    /** 宿主状态回包：宿主进程活着且令牌已解析时才会发出，可作为探活信号 */
+    private static final String ACTION_STATUS_REPLY = BuildConfig.APPLICATION_ID + ".status";
     private static final String ACTION_CONTROL = HOST_PACKAGE + ".sesame_f.control";
     private static final String SP_NAME = "sesame_f_host_bridge";
     private static final String KEY_TOKEN = "token";
@@ -145,6 +147,52 @@ public final class HostBridge {
     }
 
     /**
+     * 探活：向宿主发一次 {@code status}，等它的定向回包。
+     *
+     * <p>比读进程列表可靠：Android 5.1 起 {@code getRunningAppProcesses} 只返回自己的进程，
+     * 而回环端口又可能被别的应用占用；状态回包只可能由活着的宿主进程发出。
+     * 未配对也能探活（宿主对 {@code status} 不校验令牌，只回送状态）。
+     *
+     * <p><b>会阻塞到超时，必须在子线程调用。</b>
+     *
+     * @return true 表示宿主在线
+     */
+    public static boolean ping(Context context, long timeoutMs) {
+        if (context == null) {
+            return false;
+        }
+        final Context app = context.getApplicationContext();
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent intent) {
+                latch.countDown();
+            }
+        };
+        try {
+            ContextCompat.registerReceiver(app, receiver,
+                    new IntentFilter(ACTION_STATUS_REPLY), ContextCompat.RECEIVER_EXPORTED);
+        } catch (Throwable t) {
+            return false;
+        }
+        try {
+            Intent probe = new Intent(ACTION_CONTROL).setPackage(HOST_PACKAGE).putExtra("op", "status");
+            String token = getToken(app);
+            if (token != null) {
+                probe.putExtra("token", token);
+            }
+            // 宿主被系统冻结/停止时也要能收到，否则会把「能救活」误判成离线
+            probe.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+            app.sendBroadcast(probe);
+            return latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            unregisterQuietly(app, receiver);
+        }
+    }
+
+    /**
      * 发受控动作，{@code op} 须是宿主白名单里的取值。
      *
      * @return 是否真的把广播发了出去（false：参数为空、尚未配对、广播发送异常）
@@ -174,7 +222,14 @@ public final class HostBridge {
     private static final long CONFIG_PUSH_MIN_INTERVAL_MS = 3000L;
 
     /** 载荷上限：广播 extras 走 Binder，超过 1MB 会抛 TransactionTooLargeException 把模块自己带崩 */
-    private static final int CONFIG_PUSH_MAX_CHARS = 192 * 1024;
+    /**
+     * 单条广播上限。取 384KB 是为了少切几片——片与片之间有 1 秒频控强制间隔，
+     * 每多一片就多等 1.3 秒；大配置过去要切 9 片、耗时 10 秒以上。
+     */
+    private static final int CONFIG_PUSH_MAX_CHARS = 384 * 1024;
+
+    /** 兜底上限：大包被 Binder 事务或宿主拒收时，降到 192KB 重新切片重发。 */
+    private static final int CONFIG_PUSH_FALLBACK_CHARS = 192 * 1024;
 
     /**
      * 整包推送的串行锁。
@@ -318,23 +373,14 @@ public final class HostBridge {
             java.util.List<org.json.JSONObject> batches = splitConfigBatches(files);
             int parts = batches.size();
             android.util.Log.i(TAG, "push config split into " + parts + " parts: " + payload.length());
-            boolean ok = true;
-            for (int i = 0; i < parts; i++) {
-                org.json.JSONObject root = new org.json.JSONObject();
-                root.put("files", batches.get(i));
-                root.put("part", i + 1);
-                root.put("total", parts);
-                ok &= controlBroadcast(app, "pushConfig", userId, null, root.toString(),
-                        exec && i == parts - 1, token);
-                if (i < parts - 1) {
-                    // 宿主对 pushConfig 有 1 秒频控，片与片之间必须留间隔，否则后面的片会被直接丢掉
-                    try {
-                        Thread.sleep(1300L);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        return false;
-                    }
-                }
+            boolean ok = sendConfigBatches(app, userId, batches, exec, token);
+            if (!ok && parts > 0) {
+                // 兜底：384KB 的大包可能超过 Binder 事务或宿主承载，降到 192KB 重新切分重发一次，
+                // 宁可多发几片，也不能像旧版那样整包丢掉（表现为「改了没生效、反复按默认配置启动」）
+                android.util.Log.w(TAG, "config push failed at " + CONFIG_PUSH_MAX_CHARS + "B, retry with fallback");
+                java.util.List<org.json.JSONObject> safe = splitConfigBatches(files, CONFIG_PUSH_FALLBACK_CHARS);
+                android.util.Log.i(TAG, "fallback split into " + safe.size() + " parts");
+                ok = sendConfigBatches(app, userId, safe, exec, token);
             }
             return ok;
         } catch (Throwable t) {
@@ -343,9 +389,45 @@ public final class HostBridge {
         }
     }
 
+    /** 逐片发送配置，片间留 1.3 秒避开宿主 1 秒频控；任一片失败即判定整体失败。 */
+    private static boolean sendConfigBatches(Context app, String userId,
+                                             java.util.List<org.json.JSONObject> batches,
+                                             boolean exec, String token) {
+        int parts = batches.size();
+        try {
+            for (int i = 0; i < parts; i++) {
+                org.json.JSONObject root = new org.json.JSONObject();
+                root.put("files", batches.get(i));
+                root.put("part", i + 1);
+                root.put("total", parts);
+                boolean sent = controlBroadcast(app, "pushConfig", userId, null, root.toString(),
+                        exec && i == parts - 1, token);
+                if (!sent) {
+                    return false;
+                }
+                if (i < parts - 1) {
+                    Thread.sleep(1300L);
+                }
+            }
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Throwable t) {
+            // Binder 事务超限等异常一律按失败返回，交给上层降级重发，不让配置整包丢掉
+            android.util.Log.w(TAG, "sendConfigBatches failed: " + t.getClass().getSimpleName());
+            return false;
+        }
+    }
+
     /** 把整包配置按总字符数切成若干片，每片都远小于单条广播上限。 */
     private static java.util.List<org.json.JSONObject> splitConfigBatches(org.json.JSONObject files) {
-        int limit = CONFIG_PUSH_MAX_CHARS / 2;
+        return splitConfigBatches(files, CONFIG_PUSH_MAX_CHARS);
+    }
+
+    /** 按给定上限切批：上限取一半作为单片目标，留出 JSON 包装的余量。 */
+    private static java.util.List<org.json.JSONObject> splitConfigBatches(org.json.JSONObject files, int maxChars) {
+        int limit = Math.max(32 * 1024, maxChars / 2);
         java.util.List<org.json.JSONObject> batches = new java.util.ArrayList<>();
         org.json.JSONObject current = new org.json.JSONObject();
         int size = 0;

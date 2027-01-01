@@ -24,6 +24,9 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 整点秒杀：整点前用精确闹钟唤醒模块 App，再把宿主拉到前台 -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!-- 模块 App 进程常驻（默认关闭）：前台服务需要声明类型，用 specialUse 表示「保活」这类自建用途 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!--
       配置写在 /sdcard/Android/media/<宿主包名>/ 下：
       · Android 11+ 只需要 MANAGE_EXTERNAL_STORAGE（PermissionUtil 也只检查 isExternalStorageManager）
@@ -113,6 +116,11 @@
             android:resizeableActivity="true" />
 
         <activity
+            android:name=".ui.miuix.MiuixPerformanceModeActivity"
+            android:exported="false"
+            android:resizeableActivity="true" />
+
+        <activity
             android:name=".ui.miuix.MiuixAccountSwitchActivity"
             android:exported="false"
             android:resizeableActivity="true" />
@@ -135,7 +143,7 @@
             android:resizeableActivity="true"
             tools:targetApi="n" />
 
-        <!-- 云备份触发：每日闹钟（本地令牌校验）、宿主任务结束请求（配对令牌校验）、开机补排 -->
+        <!-- 整点秒杀唤醒：整点前把自己叫醒，再把宿主拉到前台 -->
         <receiver
             android:name=".ui.SecKillWakeReceiver"
             android:exported="false">
@@ -144,11 +152,39 @@
             </intent-filter>
         </receiver>
 
+        <!-- 低频存活巡检：宿主离线时由模块 App 拉起（不精确重复闹钟，15 分钟一次） -->
+        <receiver
+            android:name=".ui.KeepAliveReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="io.github.daqinshihuang.sesame.keepalive.check" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 模块 App 进程常驻（默认关闭）：开启后留一条常驻通知 -->
+        <service
+            android:name=".ui.KeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="keepAlive" />
+        </service>
+
+        <!-- 云备份触发：仅保留宿主任务结束请求（配对令牌 + 限频校验）；
+             每日闹钟与开机补排已拆到非导出的 CloudBackupInternalReceiver，避免外部伪造系统广播 -->
         <receiver
             android:name=".ui.CloudBackupReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="io.github.daqinshihuang.sesame.cloudbackup.request" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".ui.CloudBackupInternalReceiver"
+            android:exported="false">
+            <intent-filter>
                 <action android:name="io.github.daqinshihuang.sesame.cloudbackup.daily" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
@@ -221,7 +257,11 @@
                 android:resource="@xml/provider_paths" />
         </provider>
 
-        <!-- 支付宝保活：系统闹钟由模块进程静态接收器接住，再转发/拉起支付宝主进程，避免进程被杀后闹钟落空 -->
+        <!-- 支付宝保活：系统闹钟由模块进程静态接收器接住，再转发/拉起支付宝主进程，避免进程被杀后闹钟落空。
+             必须 exported="true"：闹钟的 PendingIntent 由支付宝进程创建（创建者 UID = 支付宝），
+             系统代发时按创建者 UID 投递，改成 false 会让跨 UID 广播在进入本接收器前就被拦掉。
+             防护留在下游：转发到支付宝的动态接收器时校验由令牌派生的 nonce，伪造广播执行不了任务；
+             本接收器只做「转发 + 拉起」，并做了 15 秒持久化限频，最坏情况是拉起一次支付宝。 -->
         <receiver
             android:name=".hook.AlipayAlarmRecoveryReceiver"
             android:enabled="true"

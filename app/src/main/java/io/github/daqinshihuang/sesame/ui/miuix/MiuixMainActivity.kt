@@ -22,12 +22,7 @@ import io.github.daqinshihuang.sesame.ui.settings.NativeTabPolicy
 import io.github.daqinshihuang.sesame.ui.HostBridge
 import io.github.daqinshihuang.sesame.ui.theme.LocalHostThemeStyle
 import io.github.daqinshihuang.sesame.ui.theme.ThemePrefs
-import io.github.daqinshihuang.sesame.ui.theme.BINDING_FLOATING_NAV
-import io.github.daqinshihuang.sesame.ui.theme.BINDING_GLASS_LEVEL
-import io.github.daqinshihuang.sesame.ui.theme.BINDING_GLASS_REFRACTION
-import io.github.daqinshihuang.sesame.ui.theme.BINDING_MONET
-import io.github.daqinshihuang.sesame.ui.settings.AppearanceBindingPolicy
-import io.github.daqinshihuang.sesame.ui.settings.LiquidGlassPolicy
+import io.github.daqinshihuang.sesame.ui.theme.BackdropStyle
 import io.github.daqinshihuang.sesame.ui.settings.MainSavePolicy
 import io.github.daqinshihuang.sesame.ui.settings.IconVisibilityPolicy
 import io.github.daqinshihuang.sesame.ui.settings.PermissionRefreshPolicy
@@ -39,6 +34,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -57,6 +53,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -93,10 +90,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -110,6 +105,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import com.kyant.backdrop.backdrops.layerBackdrop as dockLayerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop as rememberDockLayerBackdrop
+import io.github.daqinshihuang.sesame.ui.theme.layouts.CrystalColors
+import io.github.daqinshihuang.sesame.ui.theme.layouts.DockSize
+import io.github.daqinshihuang.sesame.ui.theme.layouts.LocalCrystal
+import io.github.daqinshihuang.sesame.ui.theme.layouts.SesameLiquidDock
 import io.github.daqinshihuang.sesame.R
 import io.github.daqinshihuang.sesame.data.Agreement
 import io.github.daqinshihuang.sesame.data.AppConfig
@@ -153,6 +154,9 @@ private val sliderModeState = mutableStateOf(AppConfig.INSTANCE.sliderMode ?: tr
 internal val githubBuildState = mutableStateOf<GitHubApkVerifier.State?>(null)
 
 class MiuixMainActivity : MiuixBaseActivity() {
+
+    /** 主界面自己铺渐变（卡片采样层与底栏采样层分开），Base 不再重复绘制 */
+    override val drawsOwnGlassAmbient: Boolean = true
 
 
     var runTypeText by mutableStateOf("")
@@ -271,11 +275,36 @@ class MiuixMainActivity : MiuixBaseActivity() {
         }
     }
 
+    /** 「自定义版本号 → 获取最新版本号」宿主回包结果（ConfigTab 观察这些字段） */
+    var latestVersionRefreshed by mutableStateOf(0)
+    var latestVersionName: String = ""
+    var latestVersionCode: Long = 0L
+    var latestVersionPhase: String = ""
+    var latestVersionStatus: String = ""
+    var latestVersionError: String = ""
+
     private val broadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val action = intent.action
             if (action != null) {
                 when (action) {
+                    BuildConfig.APPLICATION_ID + ".updateversion" -> {
+                        val token = intent.getStringExtra("token")
+                        if (token == null || token != HostBridge.getToken(context)) {
+                            Log.i("updateversion reply without valid token, ignored")
+                            return
+                        }
+                        latestVersionName = intent.getStringExtra("newestVersion") ?: ""
+                        latestVersionCode = intent.getLongExtra("newestVersionCode", 0L)
+                        latestVersionStatus = intent.getStringExtra("resultStatus") ?: ""
+                        latestVersionPhase = intent.getStringExtra("phase") ?: "all"
+                        latestVersionError = when {
+                            latestVersionName.isNotEmpty() -> ""
+                            latestVersionStatus == "rate_limited" -> "查询太频繁，请稍等再试"
+                            else -> "未获取到最新版本号"
+                        }
+                        latestVersionRefreshed = latestVersionRefreshed + 1
+                    }
                     BuildConfig.APPLICATION_ID + ".status" -> {
                         // 回包必须带本机已配对的令牌：缺失或对不上就是别人伪造的探活，忽略
                         val token = intent.getStringExtra("token")
@@ -368,6 +397,7 @@ class MiuixMainActivity : MiuixBaseActivity() {
         }
         val intentFilter = IntentFilter()
         intentFilter.addAction(BuildConfig.APPLICATION_ID + ".status")
+        intentFilter.addAction(BuildConfig.APPLICATION_ID + ".updateversion")
         // 状态广播来自注入宿主的模块进程 ⇒ EXPORTED；低版本由兼容层忽略该参数
         ContextCompat.registerReceiver(this, broadcastReceiver, intentFilter, ContextCompat.RECEIVER_EXPORTED)
         setAppContent {
@@ -682,13 +712,17 @@ fun MainScreen(activity: MiuixMainActivity) {
     val navBarInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val pageBackground = MiuixTheme.colorScheme.surface
     val pageAccent = MiuixTheme.colorScheme.primary
-    // 底栏采样真实滚动内容（官方 layerBackdrop 录制）；底栏是内容层的兄弟节点，不会录进快照。
-    val contentBackdrop = rememberLayerBackdrop(backgroundColor = pageBackground)
+    // 内置主题选了壁纸时，每个 tab 都铺光带，玻璃卡片与底栏在任何页面都有东西可透
+    val backdropActive = LocalActiveBackdrop.current != BackdropStyle.NONE
+    // 第三方 LiquidBottomTabs 使用 Kyant 采样真实滚动内容；底栏是内容层的兄弟节点，不会录进快照。
+    val dockContentBackdrop = rememberDockLayerBackdrop()
     // 卡片不能消费自己所在的 LayerBackdrop（自采样会被官方跳过）；
     // 页面本身是纯色底，用独立采样层提供同样的真实模糊/折射采样源。
     val cardBackdrop = rememberLayerBackdrop(backgroundColor = pageBackground)
-    val useGlassBackdrop = floatingNav && LiquidGlass.effectiveLevel != GlassLevel.OFF
-            && LiquidGlass.realGlassSupported
+    // 卡片采样层与是否悬浮底栏无关；否则关闭底栏后卡片只剩纯色采样，看起来就是白卡。
+    val useGlassBackdrop = LiquidGlass.effectiveLevel != GlassLevel.OFF && LiquidGlass.realGlassSupported
+    // 第三方底栏在 Android 12 也能用系统模糊，按第三方逻辑单独判断是否录制内容。
+    val dockGlassActive = LiquidGlass.effectiveLevel != GlassLevel.OFF && LiquidGlass.backdropSampling
 
     Scaffold(
         bottomBar = {
@@ -770,56 +804,61 @@ fun MainScreen(activity: MiuixMainActivity) {
             }
         } else {
         CompositionLocalProvider(LocalLiquidGlassBackdrop provides cardBackdrop) {
-            Box(Modifier.fillMaxSize().padding(padding)) {
+            BoxWithConstraints(Modifier.fillMaxSize().padding(padding)) {
+                val dockSize = DockSize(maxWidth, maxHeight, floatingNav, LocalDensity.current.fontScale)
                 if (useGlassBackdrop) {
-                    // 卡片不能采样自己所在的图层，之前 cardBackdrop 只带底色，
-                    // 卡片实际「模糊的是一块纯色」，所以看起来永远是磨砂白卡。
-                    // 这里单独铺一层可采样的底：页面底色 + 首页光带，让卡片也有真实背景可透。
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .layerBackdrop(cardBackdrop)
-                            .drawBehind {
-                                drawGlassBackdropBands(
-                                    active = selectedTab == 0,
-                                    pageBackground = pageBackground,
-                                    accent = pageAccent
-                                )
-                            }
-                    )
+                    // 卡片采样层与可见页面使用同一张壁纸，不能只给采样层铺底色。
+                    if (backdropActive || selectedTab == 0) {
+                        GlassAmbientBackground(
+                            dark = glassContentDark(pageBackground.luminance() < 0.35f),
+                            accent = pageAccent,
+                            modifier = Modifier.fillMaxSize().layerBackdrop(cardBackdrop)
+                        )
+                    } else {
+                        Box(Modifier.fillMaxSize().layerBackdrop(cardBackdrop).background(pageBackground))
+                    }
                 }
                 Box(
                     Modifier
                         .fillMaxSize()
                         .then(
-                            if (useGlassBackdrop) Modifier.layerBackdrop(contentBackdrop)
-                            else Modifier.background(pageBackground)
+                            if (dockGlassActive) {
+                                Modifier.dockLayerBackdrop(dockContentBackdrop)
+                            } else if (backdropActive) {
+                                Modifier
+                            } else {
+                                Modifier.background(pageBackground)
+                            }
                         )
                 ) {
-                    if (useGlassBackdrop && selectedTab == 0) {
-                        // 与卡片采样层同款光带：让首页真正「有东西可透」，否则透明玻璃在纯色底上等于白块
+                    if (backdropActive || ((useGlassBackdrop || dockGlassActive) && selectedTab == 0)) {
+                        GlassAmbientBackground(
+                            dark = glassContentDark(pageBackground.luminance() < 0.35f),
+                            accent = pageAccent,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    // 日志页进过一次就常驻：切回来直接是上次的列表，不会再出现「加载中」空窗；
+                    // 隐藏时靠 active=false 停掉每秒的增量读取，不占后台开销。
+                    var logEverOpened by remember { mutableStateOf(selectedTab == 1) }
+                    LaunchedEffect(selectedTab) { if (selectedTab == 1) logEverOpened = true }
+                    if (logEverOpened) {
                         Box(
                             Modifier
                                 .fillMaxSize()
-                                .drawBehind {
-                                    drawGlassBackdropBands(
-                                        active = true,
-                                        pageBackground = pageBackground,
-                                        accent = pageAccent
-                                    )
-                                }
-                        )
-                    }
-                    if (selectedTab == 1) {
-                        // 日志 tab：直接全屏嵌入日志查看页（横向分类条 + 日志列表），
-                        // 自管理滚动，不套外层 verticalScroll；embedded 模式不再重复预留状态栏
-                        ThemeSectionFontScale("logs") {
-                            LogScreen(
-                                activity, LogType.RUNTIME, embedded = true,
-                                bottomInset = (if (floatingNav) 88.dp else 12.dp) + navBarInset
-                            )
+                                .graphicsLayer { alpha = if (selectedTab == 1) 1f else 0f }
+                        ) {
+                            // 日志 tab 全屏嵌入日志查看页（横向分类条 + 日志列表），
+                            // 自管理滚动，不套外层 verticalScroll；embedded 模式不再重复预留状态栏
+                            ThemeSectionFontScale("logs") {
+                                LogScreen(
+                                    activity, LogType.RUNTIME, embedded = true, active = selectedTab == 1,
+                                    bottomInset = (if (floatingNav) 88.dp else 12.dp) + navBarInset
+                                )
+                            }
                         }
-                    } else {
+                    }
+                    if (selectedTab != 1) {
                         Column(
                             Modifier
                                 .fillMaxSize()
@@ -841,63 +880,37 @@ fun MainScreen(activity: MiuixMainActivity) {
                 }
 
                 if (floatingNav && !hideBottomNav) {
-                    FloatingGlassNavBar(
-                        backdrop = if (useGlassBackdrop) contentBackdrop else null,
-                        items = listOf(
-                            GlassNavItem(Icons.Filled.Home, "首页"),
-                            GlassNavItem(Icons.Filled.Description, "日志"),
-                            GlassNavItem(Icons.Filled.Tune, "配置"),
-                            GlassNavItem(Icons.Filled.Settings, "设置")
-                        ),
-                        selectedIndex = selectedTab,
-                        onSelect = { tab ->
-                            selectedTab = tab
-                            // 切回首页时刷新数据统计，避免停留在旧值
-                            if (tab == 0) activity.refreshStatistics()
-                        },
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(horizontal = 16.dp)
-                            // 内容已铺到屏幕底部，这里上移一个系统导航栏高度，避免和悬浮的三键按键重叠
-                            .padding(bottom = 12.dp + navBarInset)
-                    )
+                    // 与第三方主题完全同款 LiquidBottomTabs：选中圆滴、图标样式、磨砂与折射均由同一组件负责。
+                    CompositionLocalProvider(
+                        LocalCrystal provides CrystalColors(
+                            dark = glassContentDark(pageBackground.luminance() < 0.35f),
+                            primary = glassAmbientAccent(pageAccent)
+                        )
+                    ) {
+                        SesameLiquidDock(
+                            backdrop = dockContentBackdrop,
+                            size = dockSize,
+                            selectedIndex = selectedTab,
+                            onSelect = { tab ->
+                                selectedTab = tab
+                                // 切回首页时刷新数据统计，避免停留在旧值
+                                if (tab == 0) activity.refreshStatistics()
+                            },
+                            // 只关闭内置页选中胶囊的色散，消除上下缘黄蓝亮线；第三方主题保持原效果。
+                            capsuleChromaticAberration = false,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = dockSize.margin)
+                                .widthIn(max = dockSize.maxWidth)
+                                // 内容已铺到屏幕底部，这里上移一个系统导航栏高度，避免和悬浮的三键按键重叠
+                                .padding(bottom = 12.dp + navBarInset)
+                        )
+                    }
                 }
             }
         }
         }
     }
-}
-
-/**
- * 首页玻璃采样底：顶部一层极淡白雾 + 底部主题色冷雾。
- * <p>玻璃必须「有东西可透」，纯色底上再透明也只是白块；这两道光带同时画给卡片采样层与实际内容层，
- * 保证卡片折射到的背景和用户看到的一致。
- */
-private fun DrawScope.drawGlassBackdropBands(active: Boolean, pageBackground: Color, accent: Color) {
-    if (!active) {
-        return
-    }
-    val dark = pageBackground.luminance() < 0.35f
-    drawRect(
-        Brush.verticalGradient(
-            listOf(
-                Color.White.copy(alpha = if (dark) 0.05f else 0.55f),
-                Color.Transparent
-            ),
-            startY = 0f,
-            endY = size.height * 0.42f
-        )
-    )
-    drawRect(
-        Brush.verticalGradient(
-            listOf(
-                Color.Transparent,
-                accent.copy(alpha = if (dark) 0.08f else 0.05f)
-            ),
-            startY = size.height * 0.55f,
-            endY = size.height
-        )
-    )
 }
 
 @Composable
@@ -909,7 +922,8 @@ fun HomeTab(activity: MiuixMainActivity) {
 
     // 标题与加载状态合并成一张主页横幅；示意图只表达排版，正文仍按统一边线对齐。
     val scheme = MiuixTheme.colorScheme
-    val darkCard = LocalHostThemeStyle.current?.dark ?: (scheme.surface.luminance() < 0.35f)
+    val darkCard = LocalHostThemeStyle.current?.dark
+        ?: glassContentDark(scheme.surface.luminance() < 0.35f)
     val statusText = if (darkCard) Color(0xFFA5D6A7) else Color(0xFF2E7D32)
     val statusIcon = if (darkCard) Color(0xFF81C784) else Color(0xFF2E7D32)
     GlassCardColumn(
@@ -1398,7 +1412,7 @@ class MiuixLogSettingsActivity : MiuixBaseActivity() {
         setAppContent {
             Scaffold(
                 topBar = { LogTopBar(title = "日志开关", onBack = { finish() }) },
-                containerColor = MiuixTheme.colorScheme.surface
+                containerColor = glassPageContainerColor()
             ) { padding ->
                 Column(
                     Modifier
@@ -1762,17 +1776,28 @@ fun ConfigTab(activity: MiuixMainActivity, onAccountDragChange: (Boolean) -> Uni
                 )
             }
         )
-        items.forEach { row ->
-            val (userId, title, summary) = row
-            val openSettings = {
-                val intent = Intent(context, MiuixSettingsActivity::class.java)
-                if (userId != null) intent.putExtra("userId", userId)
-                context.startActivity(intent)
-            }
-            if (userId == null) {
-                // 「默认」不是账号，只提供进入配置
-                ArrowPreference(title = title, summary = summary, onClick = openSettings)
-            } else {
+        // 「默认」与账号设置、全局配置同卡；真实账号单独一卡，避免账号一多就拉成一整张长卡。
+        items.firstOrNull { it.first == null }?.let { row ->
+            val (_, title, summary) = row
+            ArrowPreference(
+                title = title,
+                summary = summary,
+                onClick = { context.startActivity(Intent(context, MiuixSettingsActivity::class.java)) }
+            )
+        }
+    }
+    if (items.any { it.first != null }) {
+        Spacer(Modifier.height(12.dp))
+        CardColumn {
+            items.filter { it.first != null }.forEach { row ->
+                val userId = requireNotNull(row.first)
+                val title = row.second
+                val summary = row.third
+                val openSettings = {
+                    val intent = Intent(context, MiuixSettingsActivity::class.java)
+                    intent.putExtra("userId", userId)
+                    context.startActivity(intent)
+                }
                 // key 必须同时包住 pointerInput 与整行：换位只移动这个 UID 的组合，不重启手势
                 key(userId) {
                 val isDragging = draggingUid == userId
@@ -1878,6 +1903,12 @@ fun ConfigTab(activity: MiuixMainActivity, onAccountDragChange: (Boolean) -> Uni
     // 功能：全局配置（不分账号），与上面的「按账号配置」并列放在配置页更合理
     SmallTitle(text = "功能")
     CardColumn {
+        // 全局执行强度覆盖各账号、各模块自己的保护配置，入口放在多号切换上方
+        ArrowPreference(
+            title = "执行强度",
+            summary = "全局调整熔断、风控、冷却、预算与重试（优先级最高）",
+            onClick = { context.startActivity(Intent(context, MiuixPerformanceModeActivity::class.java)) }
+        )
         // 多号切换相关配置都是全局的，集中在这一处设置，不再分散到每个账号的独立设置里
         ArrowPreference(
             title = "多号切换",
@@ -1905,6 +1936,9 @@ fun ConfigTab(activity: MiuixMainActivity, onAccountDragChange: (Boolean) -> Uni
             // 换接口要重挂 RPC bridge，必须让注入进程整体重启（只重载配置不够）
             activity.broadcastRestart()
         }
+    }
+    Spacer(Modifier.height(12.dp))
+    CardColumn {
         var showToast by remember { mutableStateOf(AppConfig.INSTANCE.showToast ?: true) }
         BooleanSwitch("气泡提示", showToast) {
             AppConfig.INSTANCE.showToast = it
@@ -1945,6 +1979,148 @@ fun ConfigTab(activity: MiuixMainActivity, onAccountDragChange: (Boolean) -> Uni
             saveAppConfigOrToast(context)
             closeCaptchaDialog = it
             activity.broadcastReloadConfig()
+        }
+    }
+    Spacer(Modifier.height(12.dp))
+    CardColumn {
+
+        // 隐藏支付宝底栏按钮（理财/视频/消息）：全局配置，与账号无关（移植自 Sesame-M）
+        val hiddenTabs = AppConfig.INSTANCE.hideAlipayTabs ?: emptyList()
+        var showTabDialog by remember { mutableStateOf(false) }
+        ArrowPreference(
+            title = "隐藏支付宝底栏按钮",
+            summary = if (hiddenTabs.isEmpty()) "未隐藏（点击选择）"
+            else "已隐藏：" + hiddenTabs.joinToString("、") { tabLabel(it) },
+            onClick = { showTabDialog = true }
+        )
+        if (showTabDialog) {
+            AlipayTabPickerDialog(
+                initial = hiddenTabs,
+                onConfirm = { picked ->
+                    AppConfig.INSTANCE.hideAlipayTabs = picked
+                    saveAppConfigOrToast(context)
+                    activity.broadcastReloadConfig()
+                    showTabDialog = false
+                },
+                onDismiss = { showTabDialog = false }
+            )
+        }
+
+        // ===== 自定义支付宝版本号（全局，不分账号） =====
+        // 把支付宝对外显示的 PackageInfo.versionName / versionCode 改成这里填的值（宿主侧 FakeVersionHook）。
+        var fakeVerEnabled by remember { mutableStateOf(AppConfig.INSTANCE.fakeVersionEnabled == true) }
+        BooleanSwitch("自定义版本号", fakeVerEnabled,
+            summary = "把支付宝对外显示的版本改成下面填的值（如 12.12.68.8000 / 212670，需重启支付宝后用）") {
+            AppConfig.INSTANCE.fakeVersionEnabled = it
+            saveAppConfigOrToast(context)
+            fakeVerEnabled = it
+            activity.broadcastReloadConfig()
+        }
+        if (fakeVerEnabled) {
+            var fakeVerName by remember { mutableStateOf(AppConfig.INSTANCE.fakeVersionName ?: "") }
+            top.yukonga.miuix.kmp.basic.TextField(
+                value = fakeVerName,
+                onValueChange = { text ->
+                    val filtered = text.filter { it.isDigit() || it == '.' }.take(24)
+                    fakeVerName = filtered
+                    AppConfig.INSTANCE.fakeVersionName = filtered
+                    saveAppConfigOrToast(context)
+                    // 不逐字发 reloadConfig：受控通道 reloadConfig 有 10 秒频控，逐字发只有第一下能过；
+                    // 统一由下方 600ms 防抖 LaunchedEffect 发一次
+                },
+                label = "版本名 versionName（例：12.12.68.8000）",
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                colors = liquidTextFieldColors(),
+                trailingIcon = {
+                    if (fakeVerName.isNotEmpty()) {
+                        Text(
+                            "×",
+                            fontSize = 18.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier.padding(end = 12.dp).clickable {
+                                fakeVerName = ""
+                                AppConfig.INSTANCE.fakeVersionName = ""
+                                saveAppConfigOrToast(context)
+                            }
+                        )
+                    }
+                }
+            )
+            var fakeVerCode by remember { mutableStateOf((AppConfig.INSTANCE.fakeVersionCode ?: 0L).let { if (it <= 0L) "" else it.toString() }) }
+            top.yukonga.miuix.kmp.basic.TextField(
+                value = fakeVerCode,
+                onValueChange = { text ->
+                    val filtered = text.filter { it.isDigit() }.take(12)
+                    fakeVerCode = filtered
+                    AppConfig.INSTANCE.fakeVersionCode = filtered.toLongOrNull() ?: 0L
+                    saveAppConfigOrToast(context)
+                },
+                label = "版本码 versionCode（例：212670）",
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                colors = liquidTextFieldColors(),
+                trailingIcon = {
+                    if (fakeVerCode.isNotEmpty()) {
+                        Text(
+                            "×",
+                            fontSize = 18.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier.padding(end = 12.dp).clickable {
+                                fakeVerCode = ""
+                                AppConfig.INSTANCE.fakeVersionCode = 0L
+                                saveAppConfigOrToast(context)
+                            }
+                        )
+                    }
+                }
+            )
+            // 输入防抖：值变化后 600ms 统一发一次 reloadConfig（避开 10 秒频控丢包）
+            androidx.compose.runtime.LaunchedEffect(fakeVerName, fakeVerCode) {
+                androidx.compose.runtime.withFrameNanos { }
+                kotlinx.coroutines.delay(600)
+                activity.broadcastReloadConfig()
+            }
+            // 「获取最新版本号」：让宿主调支付宝检查更新 RPC 取服务端最新版；回包走 updateversion 广播
+            val refreshed = activity.latestVersionRefreshed
+            var queryTip by remember { mutableStateOf("") }
+            androidx.compose.runtime.LaunchedEffect(refreshed) {
+                if (refreshed > 0) {
+                    val v = activity.latestVersionName
+                    val vc = activity.latestVersionCode
+                    val phase = activity.latestVersionPhase
+                    if (v.isNotEmpty()) {
+                        if (fakeVerName != v) {
+                            fakeVerName = v
+                            AppConfig.INSTANCE.fakeVersionName = v
+                        }
+                        if (vc > 0L && fakeVerCode != vc.toString()) {
+                            fakeVerCode = vc.toString()
+                            AppConfig.INSTANCE.fakeVersionCode = vc
+                        }
+                        AppConfig.save()
+                        activity.broadcastReloadConfig()
+                        queryTip = if (vc > 0L) {
+                            "已填入最新版本 $v / $vc"
+                        } else if (phase == "vn") {
+                            "已填入版本号 $v，正在读取版本码…"
+                        } else {
+                            "已填入最新版本号 $v（版本码未取到）"
+                        }
+                    } else {
+                        queryTip = activity.latestVersionError.ifEmpty { "查询失败" }
+                    }
+                }
+            }
+            ArrowPreference(
+                title = "获取最新版本号",
+                summary = when {
+                    queryTip.isNotEmpty() -> queryTip
+                    else -> "需先在支付宝「关于 → 检测更新」手动点一次（只记地址、不下载），之后再点这里"
+                },
+                onClick = {
+                    queryTip = "正在查询…"
+                    HostBridge.send(context, "queryUpdateVersion", null, null, false)
+                }
+            )
         }
         var gameAutoCapture by remember { mutableStateOf(AppConfig.INSTANCE.gameAutoCapture ?: true) }
         var gameCaptureActive by remember { mutableStateOf(AppConfig.INSTANCE.gameCaptureActive ?: false) }
@@ -2079,10 +2255,47 @@ fun SettingsTab(activity: MiuixMainActivity) {
             summary = "管理芝麻粒-F 自身的通知权限",
             onClick = { activity.openNotificationSettings(activity.packageName) }
         )
+        // 通知权限/渠道被关或宿主前台服务受限时，直接在摘要里写明原因，点击即可跳系统通知设置
+        val noticeHealth = io.github.daqinshihuang.sesame.util.NotificationUtil.healthText() ?: ""
         ArrowPreference(
             title = "常驻通知",
-            summary = "管理支付宝通知；常驻与秒杀成功的铃声、震动均在这里设置",
+            summary = noticeHealth.ifBlank { "管理支付宝通知；常驻与秒杀成功的铃声、震动均在这里设置" },
             onClick = { activity.openNotificationSettings("com.eg.android.AlipayGphone") }
+        )
+        // 本地治理拦截（预算/熔断/单轮上限）按模块×分类×原因聚合，回答「今天为什么没领」
+        val governanceSummary = remember(activity.permissionRefreshKey) {
+            io.github.daqinshihuang.sesame.util.GovernanceDiagnostics.summary(5)
+        }
+        ArrowPreference(
+            title = "今日拦截统计",
+            summary = governanceSummary.ifBlank { "暂无本地预算/熔断拦截" },
+            onClick = { ToastUtil.show(context, governanceSummary.ifBlank { "今日暂无本地治理拦截" }) }
+        )
+        // 每日请求上限：无需开启「火力全开」（会同时关掉风控与接口冷却）即可安全放宽预算
+        var budgetScale by remember {
+            mutableStateOf(io.github.daqinshihuang.sesame.util.GovernancePolicy.budgetScalePercent())
+        }
+        ArrowPreference(
+            title = "每日请求上限",
+            summary = "当前 ${budgetScale}%（点击切换 100% / 150% / 200% / 300%，300% 后恢复默认）；"
+                    + "风控与节拍仍保留",
+            onClick = {
+                val options = io.github.daqinshihuang.sesame.util.GovernancePolicy.BUDGET_SCALE_OPTIONS
+                val prev = AppConfig.INSTANCE.governanceBudgetScale ?: 100
+                val idx = options.indexOf(prev)
+                val next = if (idx < 0 || idx >= options.size - 1) options[0] else options[idx + 1]
+                AppConfig.INSTANCE.governanceBudgetScale = next
+                if (saveAppConfigOrToast(context)) {
+                    io.github.daqinshihuang.sesame.util.GovernancePolicy.setBudgetScalePercent(next)
+                    budgetScale = next
+                    ToastUtil.show(
+                        context,
+                        if (next == 100) "已恢复默认每日请求上限" else "每日请求上限已调整为 ${next}%"
+                    )
+                } else {
+                    AppConfig.INSTANCE.governanceBudgetScale = prev
+                }
+            }
         )
         // 文件权限：常驻显示当前授权状态，未授权时点击直接跳到系统授权页；
         // 依赖 permissionRefreshKey，从系统设置页返回后（onResume）重新读取
@@ -2114,6 +2327,9 @@ fun SettingsTab(activity: MiuixMainActivity) {
                 }
             }
         )
+    }
+    Spacer(Modifier.height(12.dp))
+    CardColumn {
         // 全量备份/恢复已并入「云端备份」页的「本地整包」组，这里不再重复提供入口
         var iconHidden by remember { mutableStateOf(activity.isIconHidden()) }
         var pendingIconHidden by remember { mutableStateOf<Boolean?>(null) }
@@ -2158,6 +2374,15 @@ fun SettingsTab(activity: MiuixMainActivity) {
                 AppConfig.INSTANCE.logViewByRun = !it
             }
         }
+        var logVerboseDetail by remember { mutableStateOf(AppConfig.INSTANCE.logVerboseDetail ?: true) }
+        BooleanSwitch("日志详略切换", logVerboseDetail, summary = "打开为详细日志：术语后补一句白话说明；关闭为简略日志") {
+            AppConfig.INSTANCE.logVerboseDetail = it
+            if (saveAppConfigOrToast(context)) {
+                logVerboseDetail = it
+            } else {
+                AppConfig.INSTANCE.logVerboseDetail = !it
+            }
+        }
         BooleanSwitch("跟随系统设置", followSystem) {
             val saved = saveUiMode(context, followSystem = it)
             if (!saved) ToastUtil.show(context, SystemSettingsPolicy.uiModeSaveFailedText())
@@ -2198,20 +2423,36 @@ fun SettingsTab(activity: MiuixMainActivity) {
             if (PermissionRefreshPolicy.shouldShowBatteryRequest(batteryPerm, hasPerm)) {
                 ArrowPreference(
                     title = "立即申请权限",
+                    summary = "有 root 时直接加入白名单，否则打开系统授权页",
                     onClick = {
                         val targetPackage = "com.eg.android.AlipayGphone"
                         if (!SystemSettingsPolicy.isValidPackage(targetPackage)) {
                             ToastUtil.show(context, SystemSettingsPolicy.batteryRequestFailedText())
                         } else {
-                            try {
-                                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                    data = Uri.parse("package:" + targetPackage)
+                            // root 通道要等 su 授权与命令结束，不能压在 UI 线程；
+                            // 拿到白名单就不再弹系统页，拿不到才退回原来的授权页
+                            Thread({
+                                val granted = io.github.daqinshihuang.sesame.util.DozeWhitelist
+                                    .grantWithRoot(context, targetPackage)
+                                Handler(Looper.getMainLooper()).post {
+                                    if (granted) {
+                                        activity.permissionRefreshKey++
+                                        ToastUtil.show(context,
+                                            io.github.daqinshihuang.sesame.ui.settings.DozeWhitelistPolicy
+                                                .rootSuccessText())
+                                    } else {
+                                        try {
+                                            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                                data = Uri.parse("package:" + targetPackage)
+                                            }
+                                            context.startActivity(intent)
+                                        } catch (e: Exception) {
+                                            ToastUtil.show(context, SystemSettingsPolicy.batteryRequestFailedText())
+                                        }
+                                    }
                                 }
-                                context.startActivity(intent)
-                            } catch (e: Exception) {
-                                ToastUtil.show(context, SystemSettingsPolicy.batteryRequestFailedText())
-                            }
+                            }, "Sesame-DozeWhitelist").start()
                         }
                     }
                 )
@@ -2226,77 +2467,44 @@ fun SettingsTab(activity: MiuixMainActivity) {
                 AppConfig.INSTANCE.wakeScreenOnNetworkFail = !it
             }
         }
+        var keepAliveForeground by remember { mutableStateOf(AppConfig.INSTANCE.keepAliveForeground ?: false) }
+        BooleanSwitch("进程常驻", keepAliveForeground, "留一条常驻通知；模块 App 活着时存活巡检与秒杀唤醒更可靠（默认关闭）") {
+            AppConfig.INSTANCE.keepAliveForeground = it
+            if (saveAppConfigOrToast(context)) {
+                keepAliveForeground = it
+                io.github.daqinshihuang.sesame.ui.KeepAliveService.apply(context)
+            } else {
+                AppConfig.INSTANCE.keepAliveForeground = !it
+            }
+        }
+        var seckillAlarmClock by remember { mutableStateOf(AppConfig.INSTANCE.seckillAlarmClock ?: false) }
+        BooleanSwitch("秒杀唤醒", seckillAlarmClock, "用系统闹钟强唤醒，深度休眠下更准；开启后状态栏会显示闹钟图标（默认关闭）") {
+            AppConfig.INSTANCE.seckillAlarmClock = it
+            if (saveAppConfigOrToast(context)) {
+                seckillAlarmClock = it
+                // 立即重排：开关改了不该等到下次进页面才生效
+                io.github.daqinshihuang.sesame.ui.SecKillWake.rescheduleFromConfig(context)
+            } else {
+                AppConfig.INSTANCE.seckillAlarmClock = !it
+            }
+        }
+        var jankTrace by remember { mutableStateOf(AppConfig.INSTANCE.jankTrace ?: false) }
+        BooleanSwitch("卡顿归因", jankTrace, "排查用：记录宿主主线程 >200ms 掉帧与当时后台动作，平时保持关闭") {
+            AppConfig.INSTANCE.jankTrace = it
+            if (saveAppConfigOrToast(context)) {
+                jankTrace = it
+                // 归因开关要在宿主进程即时启停，不能等下次重启支付宝
+                activity.broadcastReloadConfig()
+            } else {
+                AppConfig.INSTANCE.jankTrace = !it
+            }
+        }
     }
     Spacer(Modifier.height(16.dp))
 
     SmallTitle(text = "外观")
-    LaunchedEffect(context) { LiquidGlass.ensureLoaded(context) }
-    val monetEnabled = LiquidGlass.monetEnabled
-    val floatingNavEnabled = LiquidGlass.floatingNavEnabled
-    val glassLevel = LiquidGlass.level
-    val effectiveGlassLevel = LiquidGlass.effectiveLevel
-    var showGlassLevelDialog by remember { mutableStateOf(false) }
-    val monetLocked = ThemePrefs.isGlobalBindingLocked(BINDING_MONET)
-    val floatingNavLocked = ThemePrefs.isGlobalBindingLocked(BINDING_FLOATING_NAV)
-    val glassLevelLocked = ThemePrefs.isGlobalBindingLocked(BINDING_GLASS_LEVEL)
-    val glassRefractionLocked = ThemePrefs.isGlobalBindingLocked(BINDING_GLASS_REFRACTION)
-    val glassFixedLabel = AppearanceBindingPolicy.glassLevelLabel(
-        ThemePrefs.globalBindingFixedValue(BINDING_GLASS_LEVEL) ?: "off"
-    )
     CardColumn {
-        // 动态取色、悬浮底栏与液态玻璃同时存在于主题自身设置里；
-        // 主题声明了绑定就写回主题设置，未声明才直接改全局状态，避免被 applyActive 覆盖
-        SwitchPreference(
-            checked = monetEnabled,
-            onCheckedChange = { checked ->
-                if (monetLocked) {
-                    ToastUtil.show(context, AppearanceBindingPolicy.lockedHint("动态取色"))
-                } else if (!ThemePrefs.applyGlobalBinding(context, BINDING_MONET, AppearanceBindingPolicy.booleanValue(checked))) {
-                    LiquidGlass.setMonetEnabled(context, checked)
-                }
-            },
-            title = "动态取色",
-            summary = when {
-                monetLocked -> AppearanceBindingPolicy.lockedHint("动态取色")
-                !LiquidGlass.monetSupported -> "当前系统低于 Android 12，不支持动态取色"
-                ThemePrefs.isGlobalBindingThemeManaged(BINDING_MONET) ->
-                    "跟随系统壁纸颜色 (Android 12+) · " + AppearanceBindingPolicy.managedHint(ThemePrefs.activeTheme.name)
-                else -> "跟随系统壁纸颜色 (Android 12+)"
-            }
-        )
-        SwitchPreference(
-            checked = floatingNavEnabled,
-            onCheckedChange = { checked ->
-                if (floatingNavLocked) {
-                    ToastUtil.show(context, AppearanceBindingPolicy.lockedHint("悬浮底栏"))
-                } else if (!ThemePrefs.applyGlobalBinding(context, BINDING_FLOATING_NAV, AppearanceBindingPolicy.booleanValue(checked))) {
-                    LiquidGlass.setFloatingNavEnabled(context, checked)
-                }
-            },
-            title = "悬浮底栏",
-            summary = when {
-                floatingNavLocked -> AppearanceBindingPolicy.lockedHint("悬浮底栏")
-                ThemePrefs.isGlobalBindingThemeManaged(BINDING_FLOATING_NAV) ->
-                    "在主界面使用悬浮底栏；Android 13 以下效果不完整 · " + AppearanceBindingPolicy.managedHint(ThemePrefs.activeTheme.name)
-                else -> "在主界面使用悬浮底栏；Android 13 以下效果不完整"
-            }
-        )
-        ArrowPreference(
-            title = "液态玻璃",
-            summary = when {
-                glassLevelLocked -> AppearanceBindingPolicy.lockedHint(glassFixedLabel)
-                glassLevel == GlassLevel.ENHANCED && effectiveGlassLevel != glassLevel ->
-                    LiquidGlassPolicy.fallbackHint(LiquidGlass.supported, LiquidGlass.backdropSampling)
-                else -> "${glassLevel.label}：${glassLevel.summary}"
-            },
-            onClick = {
-                if (glassLevelLocked) {
-                    ToastUtil.show(context, AppearanceBindingPolicy.lockedHint(glassFixedLabel))
-                } else {
-                    showGlassLevelDialog = true
-                }
-            }
-        )
+        // 动态取色、悬浮底栏与液态玻璃统一由主题设置页提供，这里只保留主题入口。
         ArrowPreference(
             title = "主题",
             summary = "${ThemePrefs.activeTheme.name} · 字体 ${ThemePrefs.fontPercent}% · UI 比例 ${ThemePrefs.uiPercentFor(ThemePrefs.activeTheme)}%",
@@ -2309,76 +2517,6 @@ fun SettingsTab(activity: MiuixMainActivity) {
         )
     }
     Spacer(Modifier.height(16.dp))
-
-    if (showGlassLevelDialog) {
-        Dialog(onDismissRequest = { showGlassLevelDialog = false }) {
-            GlassDialogCard(contentPadding = PaddingValues(vertical = 10.dp)) {
-                Text(
-                    text = "液态玻璃",
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                    color = MiuixTheme.colorScheme.onBackground
-                )
-                GlassLevel.entries.forEach { lv ->
-                    val lvHint = LiquidGlassPolicy.optionHint(
-                        AppearanceBindingPolicy.glassLevelValue(lv.name),
-                        LiquidGlass.supported,
-                        LiquidGlass.backdropSampling
-                    )
-                    RadioButtonPreference(
-                        title = lv.label,
-                        summary = if (lvHint.isEmpty()) lv.summary else lv.summary + "；" + lvHint,
-                        selected = glassLevel == lv,
-                        onClick = {
-                            if (!ThemePrefs.applyGlobalBinding(context, BINDING_GLASS_LEVEL, AppearanceBindingPolicy.glassLevelValue(lv.name))) {
-                                LiquidGlass.setLevel(context, lv)
-                            }
-                            if (LiquidGlass.level != lv) {
-                                ToastUtil.show(context, LiquidGlassPolicy.saveFailedText())
-                            } else {
-                                ToastUtil.show(
-                                    context,
-                                    LiquidGlassPolicy.levelSwitchText(lv.name, LiquidGlass.supported, LiquidGlass.backdropSampling)
-                                )
-                            }
-                            // 选增强档时保留弹窗，便于接着调下方的玻璃强度；其他档关闭
-                            if (lv != GlassLevel.ENHANCED) showGlassLevelDialog = false
-                        }
-                    )
-                }
-                // 玻璃强度：仅真玻璃（增强档）出现；低版本提示原因并置灰不可选
-                if (glassLevel == GlassLevel.ENHANCED) {
-                    Text(
-                        text = "玻璃强度",
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        color = MiuixTheme.colorScheme.onBackground
-                    )
-                    GlassRefraction.entries.forEach { r ->
-                        RadioButtonPreference(
-                            title = "${r.label}（${r.dp}dp）",
-                            summary = if (LiquidGlass.supported) "边缘折射强度，越大边缘弯曲越明显" else "当前设备不支持背景模糊，需 Android 13 及以上",
-                            selected = LiquidGlass.refraction == r,
-                            onClick = {
-                                if (glassRefractionLocked) {
-                                    ToastUtil.show(context, AppearanceBindingPolicy.lockedHint("固定强度"))
-                                } else if (!LiquidGlass.supported) {
-                                    ToastUtil.show(context, LiquidGlassPolicy.refractionUnsupportedText())
-                                } else {
-                                    if (!ThemePrefs.applyGlobalBinding(context, BINDING_GLASS_REFRACTION, AppearanceBindingPolicy.refractionValue(r.name))) {
-                                        LiquidGlass.setRefraction(context, r)
-                                    }
-                                    if (LiquidGlass.refraction != r) {
-                                        ToastUtil.show(context, LiquidGlassPolicy.saveFailedText())
-                                    } else {
-                                        ToastUtil.show(context, LiquidGlassPolicy.refractionSwitchText(r.label))
-                                    }
-                                }
-                            }
-                        )
-                    }
-                }
-            }
-        }
-    }
 
     SmallTitle(text = "关于")
     CardColumn {

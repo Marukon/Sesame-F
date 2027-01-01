@@ -60,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +68,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -468,8 +470,10 @@ class MiuixLogViewerActivity : MiuixBaseActivity() {
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() -> Unit)? = null, embedded: Boolean = false, bottomInset: Dp = 0.dp, categoryDropdown: Boolean = false) {
+fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() -> Unit)? = null, embedded: Boolean = false, bottomInset: Dp = 0.dp, categoryDropdown: Boolean = false, active: Boolean = true) {
     val context = LocalContext.current
+    // 是否正被显示：日志页在主界面里常驻（保留已读列表），隐藏时停止刷新，避免后台白读盘
+    val screenActive by rememberUpdatedState(active)
     // 页内分类标签：初始选 initialLogType 对应的 tab，若被设置页禁用则取第一个启用的
     val initialTab = remember {
         val target = LogTab.fromLogType(initialLogType)
@@ -596,10 +600,33 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
             listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
         }
     }
+    // 是否手动翻看过历史：用手指拖动/甩动那一刻置位，滑回最新一条后复位。
+    // 不能用 firstVisibleItemIndex==0 当「要不要继续跟随」的判据：新日志插在索引 0，
+    // 列表按 key 锚住旧内容后索引会变成 N，读循环把它当成「人在翻历史」而停止读取与跟随，
+    // 画面就永远停在中间、内容一路压到底栏下面，且再也不自己回来。
+    var userLeftBottom by remember { mutableStateOf(false) }
+    LaunchedEffect(listState) {
+        // 只在「滚动中且已离开最新一条」时置位：程序 scrollToItem(0) 也会短暂触发
+        // isScrollInProgress，不看 atBottom 会把程序跟随误判成「用户在翻历史」。
+        snapshotFlow { listState.isScrollInProgress && !atBottom }
+            .collect { if (it) userLeftBottom = true }
+    }
+    LaunchedEffect(listState) {
+        snapshotFlow { atBottom }.collect { if (it) userLeftBottom = false }
+    }
 
     // 切换分类时回到最新（列表 reverseLayout，0 即最新一条）
     LaunchedEffect(currentTab, account) {
+        userLeftBottom = false
         listState.scrollToItem(0)
+    }
+
+    // 切回日志 tab（页面常驻，隐藏期间不读日志）：没在翻历史就贴回最新一条，
+    // 否则页面停在隐藏前的位置，最新日志全在底栏下面。
+    LaunchedEffect(active) {
+        if (active && entries.isNotEmpty() && !userLeftBottom && !listState.isScrollInProgress) {
+            listState.scrollToItem(0)
+        }
     }
 
     // 宿主私有目录日志的增量拉取：内部带节流，可以在每秒的刷新循环里直接调用。
@@ -613,24 +640,38 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
         // 首次读取:整份日志与轮次锚点都在 IO 线程解析,读完才置 loaded,
         // 中间的空列表显示「加载中」而不是「(空)」
         var lastParts: List<List<LogEntry>> = emptyList()
-        val (firstParts, anchors) = withContext(Dispatchers.IO) {
+        // 先只读本页日志（增量、很轻），立刻放行首屏；
+        // 轮次要扫运行日志全文，放到首屏之后再算，否则切到日志页要干等「加载中」。
+        val firstParts = withContext(Dispatchers.IO) {
             syncHostLogs()
-            currentTab.types.map { readers.getValue(it).poll(it.forAccount(account)) } to readRuntimeAnchors(account)
+            currentTab.types.map { readers.getValue(it).poll(it.forAccount(account)) }
         }
         lastParts = firstParts
         entries = mergeLogParts(firstParts)
-        runtimeAnchors = anchors
         loaded = true
+        // 首屏直接停在最新一条：reverseLayout 下索引 0 在底部。数据没到位时前面的 scrollToItem 是空操作，
+        // 不补这一下会停在最旧的一条，用户得手动往上滑才能看到最新日志。
+        listState.scrollToItem(0)
+        runtimeAnchors = withContext(Dispatchers.IO) { readRuntimeAnchors(account) }
         while (true) {
             delay(LOG_REFRESH_INTERVAL_MS)
+            if (!screenActive) {
+                continue
+            }
             if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                 continue
             }
             // 用户翻看历史或正在拖动时先暂停读取。读取器会推进文件偏移，
             // 如果先读后丢弃新增内容，回到底部后就再也看不到这批日志。
-            if (!autoFollow || listState.isScrollInProgress || !atBottom) {
+            if (!autoFollow || listState.isScrollInProgress || userLeftBottom) {
                 continue
             }
+            /*
+             * 先记下「读取前是否贴底」。新日志是插到索引 0（底部）的，列表会按 key 锚住原来那条，
+             * 插入完成后再看 firstVisibleItemIndex 已经不是 0 —— 原来放在重组后判断的跟随因此永远错过，
+             * 表现就是新日志来了要手动往上滑一下才看得到。
+             */
+            val stickToNewest = !listState.isScrollInProgress && !userLeftBottom
             val parts = withContext(Dispatchers.IO) {
                 syncHostLogs()
                 currentTab.types.map { readers.getValue(it).poll(it.forAccount(account)) }
@@ -643,13 +684,18 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
             lastParts = parts
             entries = mergeLogParts(parts)
             revision++
+            // 读取期间用户如果已经开始自己滑，就不再抢滚动位置
+            if (stickToNewest && !listState.isScrollInProgress) {
+                listState.scrollToItem(0)
+            }
         }
     }
 
-    // 有新日志时仅在「人就在最新处、且没有手动滑动」时跟随:
-    // 手动翻看历史期间绝不改动滚动位置,否则每秒新增的日志会把你反复顶跑
+    // 有新日志时仅在「人没有手动翻历史、也不在滑动中」时跟随:
+    // 手动翻看历史期间绝不改动滚动位置,否则每秒新增的日志会把你反复顶跑；
+    // 反过来，只要没手动翻过，插入新日志后一律贴回最新一条，避免内容沉到底栏下面。
     LaunchedEffect(revision) {
-        if (entries.isNotEmpty() && autoFollow && !listState.isScrollInProgress && atBottom) {
+        if (entries.isNotEmpty() && autoFollow && !listState.isScrollInProgress && !userLeftBottom) {
             listState.scrollToItem(0)
         }
     }
@@ -711,7 +757,7 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
 
     Scaffold(
         topBar = {},
-        containerColor = MiuixTheme.colorScheme.surface,
+        containerColor = glassPageContainerColor(),
         // 两种模式都由组件自己处理 inset，Scaffold 不再重复预留
         contentWindowInsets = WindowInsets(0, 0, 0, 0)
     ) { padding ->
@@ -761,9 +807,11 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
                         // 左右只留 2dp：日志行长、折行多，边距越大可用宽度越少
                         modifier = Modifier.fillMaxSize().padding(horizontal = 2.dp),
                         verticalArrangement = Arrangement.Top,
-                        // reverseLayout 会交换内容起点/终点的 padding：top 对应列表起点（屏幕底部），
-                        // bottom 对应列表终点（屏幕顶部）。按物理方向填反会导致正文穿到玻璃头下面。
-                        contentPadding = PaddingValues(top = listBottomPad, bottom = 8.dp + headerDp)
+                        // top/bottom 仍是物理方向：reverseLayout 只把「起点」挪到屏幕底部，
+                        // 起点留白取的是 contentPadding.bottom，top 依然留给屏幕顶部。
+                        // 底部要留出悬浮底栏（含系统导航栏）的高度，否则最新一条会被压在底栏下；
+                        // 顶部留出玻璃头高度，滚到最早一条时不会穿到玻璃头下面。
+                        contentPadding = PaddingValues(top = 8.dp + headerDp, bottom = 8.dp + listBottomPad)
                     ) {
                         itemsIndexed(
                             displayList,
@@ -788,7 +836,7 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
                                         if (account != null && account != previous) {
                                             AccountHeader(item.accountTitle ?: account, showDivider = index + 1 < displayList.size)
                                         }
-                                        LogEntryCard(item)
+                                        LogEntryCard(item, showIcon = !compactLog)
                                     }
                                 }
                                 is LogRunEntry -> RunEntryCard(
@@ -797,6 +845,7 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
                                     searchQuery = searchQuery,
                                     collapseAll = collapseAll,
                                     itemIndex = index,
+                                    showIcon = !compactLog,
                                     onExpand = { idx ->
                                         // 记录展开前的收起高度,供定位时判断"高度已测量完成"
                                         revealBaseline = listState.layoutInfo.visibleItemsInfo
@@ -815,7 +864,9 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
                 LogQuickScrollbar(
                     listState = listState,
                     itemCount = displayList.size,
-                    onScrollingChanged = { quickScrolling = it },
+                    // 滚轮是瞬时 scrollToItem，不会触发 isScrollInProgress，
+                    // 这里同步记下「人手动跳走了」，否则下一次日志刷新会把位置抢回最新一条
+                    onScrollingChanged = { quickScrolling = it; if (it) userLeftBottom = true },
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .padding(top = headerDp + 8.dp, bottom = listBottomPad, end = 3.dp)
@@ -1410,7 +1461,33 @@ private fun trimLogSeparator(text: String): String =
  * <p>行首图标（⛔账号级限制）一并摘下来放到模块名之后，
  * 因此图标永远在名字右边，正文起点固定在同一列。
  */
-private fun splitLogLine(body: String, tag: String?): LogLineParts {
+/**
+ * 详细日志的白话注解：只解释容易误解的术语，按顺序取第一条命中，命中不到就不加。
+ * <p>简略模式（关闭「日志详略」）完全不加，保持原始短句。
+ */
+private val LOG_VERBOSE_NOTES = listOf(
+    "熔断" to "（请求失败太多，已自动暂停该模块，属保护不是故障）",
+    "本轮无操作" to "（这一轮没有需要执行的任务）",
+    "无响应" to "（服务端没有返回数据）",
+    "风控" to "（触发了支付宝账号风控）",
+    "限流" to "（请求太快被服务端限速）",
+    "已暂停至" to "（到时间会自动恢复）",
+    "待领取" to "（有奖励还没领）"
+)
+
+private fun logVerboseNote(text: String): String {
+    if (text.isEmpty()) {
+        return ""
+    }
+    for (pair in LOG_VERBOSE_NOTES) {
+        if (pair.second.isNotEmpty() && text.contains(pair.first)) {
+            return pair.second
+        }
+    }
+    return ""
+}
+
+private fun splitLogLine(body: String, tag: String?, showIcon: Boolean = true): LogLineParts {
     val accountMatch = LOG_ACCOUNT_PREFIX.find(body)
     val account = accountMatch?.groupValues?.getOrNull(1)
     var content = if (accountMatch == null) body else body.substring(accountMatch.range.last + 1).trimStart()
@@ -1476,7 +1553,7 @@ private fun splitLogLine(body: String, tag: String?): LogLineParts {
         afterName = if (afterName.isEmpty()) moved else moved + afterName
     }
     val title = prefixHit?.second ?: LOG_TITLE_ALIAS[rawTitle] ?: rawTitle
-    val icon = innerIcon ?: statusIcon ?: leadingIcon ?: logTagIcon(tag)
+    val icon = if (!showIcon) "" else (innerIcon ?: statusIcon ?: leadingIcon ?: logTagIcon(tag))
     // 固定句式的行整体当正文：否则「开始处理第」「开始处理子任」会被当成模块名，图标插进句子中间
     if (rawTitle.length < 2 || (afterName.isEmpty() && prefixHit == null) ||
         LOG_TITLE_NOT_NAME.any { content.startsWith(it) }
@@ -1498,7 +1575,7 @@ private fun splitLogLine(body: String, tag: String?): LogLineParts {
  * 级别只由分隔圆点的颜色表达，时间与正文始终保持正常文字色，不做整片飘红。
  */
 @Composable
-fun LogTimelineRow(entry: LogEntry) {
+fun LogTimelineRow(entry: LogEntry, showIcon: Boolean = true) {
     val tone = logEntryTone(entry.body)
     val dotColor = when (tone) {
         LogEntryTone.ERROR -> Color(0xFFFF3B30)
@@ -1507,8 +1584,11 @@ fun LogTimelineRow(entry: LogEntry) {
     }
     val timeColor = MiuixTheme.colorScheme.onSurface
     val bodyColor = MiuixTheme.colorScheme.onBackground
-    val parts = remember(entry.body, entry.tag) { splitLogLine(entry.body, entry.tag) }
-    val line = remember(entry.body, entry.tag, dotColor, timeColor, bodyColor) {
+    val parts = remember(entry.body, entry.tag, showIcon) { splitLogLine(entry.body, entry.tag, showIcon) }
+    // 详细模式：给术语补一句白话说明，省得看不懂「熔断/无响应」到底是不是故障
+    val verbose = AppConfig.INSTANCE.logVerboseDetail ?: true
+    val note = remember(entry.body, verbose) { if (verbose) logVerboseNote(parts.text) else "" }
+    val line = remember(entry.body, entry.tag, dotColor, timeColor, bodyColor, showIcon, note) {
         buildAnnotatedString {
             withStyle(SpanStyle(color = timeColor, fontFeatureSettings = "tnum")) {
                 append(entry.time ?: "")
@@ -1529,16 +1609,23 @@ fun LogTimelineRow(entry: LogEntry) {
                 withStyle(SpanStyle(fontWeight = FontWeight.Medium, color = bodyColor)) {
                     append(title)
                 }
-                if (title.length < LOG_TITLE_COLUMN) {
+                // 去掉图标的行不再补满四列，文字直接顺位接上，不留空档
+                if (showIcon && title.length < LOG_TITLE_COLUMN) {
                     append("\u3000".repeat(LOG_TITLE_COLUMN - title.length))
                 }
-            } else {
+            } else if (showIcon) {
                 append("\u3000".repeat(LOG_TITLE_COLUMN))
             }
             append(parts.icon)
             if (parts.text.isNotEmpty()) {
                 append(' ')
                 append(parts.text)
+            }
+            if (note.isNotEmpty()) {
+                withStyle(SpanStyle(color = Color(0xFFB8B8B8))) {
+                    append(' ')
+                    append(note)
+                }
             }
         }
     }
@@ -1554,8 +1641,8 @@ fun LogTimelineRow(entry: LogEntry) {
 
 /** 单条日志卡片沿用统一时间轴格式。 */
 @Composable
-fun LogEntryCard(entry: LogEntry) {
-    LogTimelineRow(entry)
+fun LogEntryCard(entry: LogEntry, showIcon: Boolean = true) {
+    LogTimelineRow(entry, showIcon)
 }
 
 /** 账号分组标题：切换账号时插一条分割线，组内每行不再重复 [账号N]。 */
@@ -1640,6 +1727,7 @@ fun RunEntryCard(
     searchQuery: String = "",
     collapseAll: Boolean = false,
     itemIndex: Int = -1,
+    showIcon: Boolean = true,
     onExpand: (Int) -> Unit = {}
 ) {
     val shown = when {
@@ -1698,7 +1786,7 @@ fun RunEntryCard(
                     if (account != null) {
                         lastAccount = account
                     }
-                    LogTimelineRow(entry)
+                    LogTimelineRow(entry, showIcon)
                 }
             }
         }
@@ -1727,7 +1815,12 @@ fun LogTopBar(
     Column(
         Modifier
             .fillMaxWidth()
-            .then(if (transparentBackground) Modifier else Modifier.background(MiuixTheme.colorScheme.surface))
+            // 选了内置壁纸时顶栏改为透明：继续用 surface 会在页面上方留下一条与壁纸不连通的色带，
+            // 顶栏文字已随壁纸反色，透出壁纸反而更整体。
+            .then(
+                if (transparentBackground || glassAmbientActive()) Modifier
+                else Modifier.background(MiuixTheme.colorScheme.surface)
+            )
             .then(if (statusBars) Modifier.statusBarsPadding() else Modifier)
     ) {
         Row(

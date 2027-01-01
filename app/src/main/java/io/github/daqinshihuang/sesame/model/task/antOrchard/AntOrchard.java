@@ -25,6 +25,7 @@ import io.github.daqinshihuang.sesame.model.task.antGame.GameTask;
 import io.github.daqinshihuang.sesame.model.task.antGame.MiniGameTaskTable;
 import io.github.daqinshihuang.sesame.model.task.antGame.MiniGameVendorReporter;
 import io.github.daqinshihuang.sesame.model.task.antGame.LinkTaskAlternative;
+import io.github.daqinshihuang.sesame.model.task.antMember.MemberClock;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.MessageUtil;
 import io.github.daqinshihuang.sesame.util.Status;
@@ -190,7 +191,17 @@ public class AntOrchard extends ModelTask {
      */
     private static String spreadStatDate = "";
 
-    private static final ArrayList<String> enableSceneList = new ArrayList<>();
+    /**
+     * 本地今日已成功施肥次数（业务日变更 / 切换账号时清零）。
+     * <p>服务端只下发「今日剩余次数」，已用次数靠 {@code 200 - 剩余} 换算；账号日额度并非 200 时
+     * 这个换算会把「今天一次没施」算成「已施 N 次」，进而误报次数用完。冲突时改用这个本地计数对照配置次数。
+     */
+    private static int spreadDoneToday = 0;
+
+    /** 本轮是否已因「服务端未返回今日剩余次数」试过一次：不判定为用完，但一轮只试一次 */
+    private static boolean spreadLeftUnknownTriedThisRun = false;
+
+    private static final List<String> enableSceneList = Collections.synchronizedList(new ArrayList<>());
 
     /* ============ 换种 / 队员让路 / 219 道具突破状态 ============ */
 
@@ -285,8 +296,8 @@ public class AntOrchard extends ModelTask {
                 .setDescription("查询并处理许愿活动与居民营地接管支线（账号未开放时当天自动跳过）"));
         modelFields.addField(orchardAdRightsTask = new BooleanModelField("orchardAdRightsTask", "农场广告权益任务", true)
                 .setDescription("自动领取芭芭农场三类肥料：扩展推荐位广告（约5次×1000g）、施肥礼包广告（最多50次×1000g，达到602上限自动停）、任务列表里奖励为肥料的已完成任务；每日上限服务端会标记并在当天跳过"));
-        modelFields.addField(orchardAgriSupport = new BooleanModelField("orchardAgriSupport", "助农行动(百县百品)", true)
-                .setDescription("参考Wao：百县百品助农行动，查询助农值并领取可领的成就档位肥料，把剩余抽奖次数用于好农货连抽，抽完再补领刚解锁的档位"));
+        modelFields.addField(orchardAgriSupport = new BooleanModelField("orchardAgriSupport", "助农行动(助农刮刮乐)", true)
+                .setDescription("合并百县百品助农行动、好农货抽抽乐与助农刮刮卡：领取成就肥料，并自动完成刮卡、连抽与领奖"));
         modelFields.addField(drawGameCenterAward = new BooleanModelField("drawGameCenterAward", "农场乐园 | 游戏宝箱", true));
         modelFields.addField(receiveOrchardGameStay = new BooleanModelField("receiveOrchardGameStay", "游戏时长任务 | 开启", false));
         //modelFields.addField(driveAnimalType = new ChoiceModelField("driveAnimalType", "驱赶小鸡 | 动作", DriveAnimalType.NONE, DriveAnimalType.nickNames));
@@ -302,7 +313,7 @@ public class AntOrchard extends ModelTask {
         modelFields.addField(supportAgriDraw = new BooleanModelField("supportAgriDraw", "助农刮刮乐(好农货抽抽乐)", false)
                 .setDescription("自动领取助农成就奖励（各阶段肥料）并刮刮乐，与「抽抽乐(阿肥寻宝记)」是两个不同活动"));
         modelFields.addField(orchardAutoHarvest = new BooleanModelField("orchardAutoHarvest", "自动收果树 | 开启", false)
-                .setDescription("果树种成可兑换时自动打开兑换列表完成收获，静默失败会跳转前台兑换页兜底"));
+                .setDescription("果树种成且有待兑换时打开一次兑换页（每天最多一次）；静默获取失败只记录日志，不再反复弹页"));
         modelFields.addField(orchardAutoPlant = new BooleanModelField("orchardAutoPlant", "自动种果树 | 开启", false)
                 .setDependsOn("orchardAutoHarvest")
                 .setDescription("收获后按种子来源自动种植；关闭时下方种子来源与种子列表自动折叠"));
@@ -2309,6 +2320,7 @@ public class AntOrchard extends ModelTask {
             spreadLimitLoggedThisRun = false;
             spreadShortageLoggedThisRun = false;
             spreadNoMainInfoLoggedThisRun = false;
+            spreadLeftUnknownTriedThisRun = false;
             spreadStalledThisRun = false;
             spreadHappyPoint = -1;
             spreadWateringCost = -1;
@@ -2420,6 +2432,8 @@ public class AntOrchard extends ModelTask {
         fertilizerProgress = 0;
         spreadUsedTimes = 0;
         fallbackSpreadCount = 0;
+        spreadDoneToday = 0;
+        spreadLeftUnknownTriedThisRun = false;
         spreadUseBatchThisTime = false;
         spreadLimitLoggedThisRun = false;
         spreadShortageLoggedThisRun = false;
@@ -2433,7 +2447,8 @@ public class AntOrchard extends ModelTask {
      * 不重置会把昨天的施肥次数当成今天的，日志「当前[xx次]」会越滚越大。
      */
     private static void resetSpreadStatIfNewDay() {
-        String today = TimeUtil.getDateStr();
+        // 业务日按北京时间算：支付宝服务端按北京 0 点换日，手机时区不同或用户改时区时不能用本地日期
+        String today = MemberClock.todayKey(System.currentTimeMillis());
         if (today.equals(spreadStatDate)) {
             return;
         }
@@ -2444,6 +2459,7 @@ public class AntOrchard extends ModelTask {
         // 果树进度跨天连续，且 checkOrchardOpen 已读取当前账号基准；这里只能重置每日计数。
         spreadUsedTimes = 0;
         fallbackSpreadCount = 0;
+        spreadDoneToday = 0;
         spreadLimitLoggedThisRun = false;
         spreadShortageLoggedThisRun = false;
         spreadHappyPoint = -1;
@@ -2505,6 +2521,8 @@ public class AntOrchard extends ModelTask {
             if (batch) {
                 TodayLedger.actual("批量施肥", 1, "次", null);
             }
+            // 本地今日成功次数：服务端「剩余次数→已用次数」换算不可信时用它对照配置次数
+            spreadDoneToday += actualTimes;
             // 兜底路径（无 farmMainAccountInfo）拿不到服务端已施次数，本地自己累计
             if (spreadHappyPoint < 0) {
                 fallbackSpreadCount += batch ? BATCH_SPREAD_SIZE : 1;
@@ -2682,7 +2700,7 @@ public class AntOrchard extends ModelTask {
                         if (fallbackSpreadCount >= fallbackTarget) {
                             if (!spreadLimitLoggedThisRun) {
                                 spreadLimitLoggedThisRun = true;
-                                Log.record("农场施肥⏭️已达次数上限[" + fallbackSpreadCount + "/" + fallbackTarget + "]");
+                                Log.record("农场施肥⏭️跳过#本轮达配置次数[" + fallbackSpreadCount + "/" + fallbackTarget + "]");
                             }
                             return false;
                         }
@@ -2692,14 +2710,40 @@ public class AntOrchard extends ModelTask {
                         spreadUseBatchThisTime = false;
                         return true;
                     }
-                    int happyPoint = Integer.parseInt(accountInfo.getString("happyPoint"));
-                    int wateringCost = accountInfo.getInt("wateringCost");
+                    int happyPoint = accountInfo.optInt("happyPoint", -1);
+                    int wateringCost = accountInfo.optInt("wateringCost", -1);
                     spreadHappyPoint = happyPoint;
                     spreadWateringCost = wateringCost;
-                    int leftTimes = accountInfo.getInt("wateringLeftTimes");
-                    int usedTimes = MAIN_SPREAD_DAILY_LIMIT - leftTimes;
+                    // 服务端权威值：今日剩余施肥次数。-1 表示未下发/不是数字，绝不能当成 0 次，
+                    // 否则「200 - 0 = 已施 200 次」会直接判成次数用完（用户当天一次都没施也提示用完）。
+                    int leftTimes = accountInfo.optInt("wateringLeftTimes", -1);
+                    if (leftTimes < 0) {
+                        // 无法判定今日次数：本轮先按单次试一次，由服务端判定（被拒时 doSpreadManure 会记下原因），
+                        // 不再直接跳过并宣称「次数用完」；一轮只试一次，避免反复空转。
+                        if (spreadLeftUnknownTriedThisRun) {
+                            return false;
+                        }
+                        spreadLeftUnknownTriedThisRun = true;
+                        spreadUsedTimes = spreadDoneToday;
+                        spreadUseBatchThisTime = false;
+                        Log.record("农场施肥⏭️[" + scene.name() + "]服务端未返回今日剩余次数#本轮先单次试一次");
+                        return true;
+                    }
+                    // 已用次数由「名义日上限 - 服务端剩余」换算，夹在 [0, 上限] 内：账号日额度不等于 200 时
+                    // 不能算出负数或超过上限的值，否则日志与判定都会失真。
+                    int usedTimes = Math.min(MAIN_SPREAD_DAILY_LIMIT,
+                            Math.max(0, MAIN_SPREAD_DAILY_LIMIT - leftTimes));
                     // 主场景的已施肥次数同样要写进统计字段，否则日志「当前[xx次]」一直是旧值
                     spreadUsedTimes = usedTimes;
+                    // 只有「服务端当日剩余次数为 0」才是真正的次数用完：先判它，避免被「肥料不足」等
+                    // 次要原因抢先播报，也避免把配置次数当成服务端额度
+                    if (leftTimes <= 0) {
+                        if (!spreadLimitLoggedThisRun) {
+                            spreadLimitLoggedThisRun = true;
+                            Log.record("农场施肥⏭️跳过#[" + scene.name() + "]服务端今日施肥次数已用完");
+                        }
+                        return false;
+                    }
 
                     int configured = configuredSpreadCount();
                     boolean mode219 = configured == BREAKTHROUGH_219_TARGET;
@@ -2760,7 +2804,12 @@ public class AntOrchard extends ModelTask {
                             && shouldBatchSpread(target, usedTimes);
                     // 一键5次时服务端一次要消耗 5 倍肥料，余额判据必须按批量算，否则会发出注定失败的请求
                     int needCost = batch ? wateringCost * BATCH_SPREAD_SIZE : wateringCost;
-                    if (happyPoint < needCost) {
+                    if (happyPoint < 0 || wateringCost < 0) {
+                        // 余额/单次消耗服务端未下发：既不按余额拦截，也不发批量（5 倍肥料够不够无从判断）
+                        batch = false;
+                        needCost = -1;
+                    }
+                    if (needCost >= 0 && happyPoint < needCost) {
                         if (batch) {
                             // 肥料不足 5 倍：退回单次（若还能施单次）
                             batch = false;
@@ -2774,10 +2823,23 @@ public class AntOrchard extends ModelTask {
                             return false;
                         }
                     }
-                    if (usedTimes >= target || (usedTimes >= MAIN_SPREAD_DAILY_LIMIT && leftTimes <= 0)) {
+                    // 配置次数已到：单独一种原因，不再和「次数用完」混成一句，避免误报
+                    if (usedTimes >= target) {
+                        if (spreadDoneToday == 0) {
+                            // 服务端还有次数、本地今天一次也没施过，但按名义 200 次换算已超额：
+                            // 说明该账号日额度不是 200、换算不可信 —— 先单次试一次，别把「还没施」误判成「次数用完」
+                            spreadUseBatchThisTime = false;
+                            if (!spreadLimitLoggedThisRun) {
+                                spreadLimitLoggedThisRun = true;
+                                Log.record("农场施肥⏭️[" + scene.name() + "]换算已用[" + usedTimes + "/" + target
+                                        + "]与服务端剩余[" + leftTimes + "]不符#本轮先单次试一次");
+                            }
+                            return true;
+                        }
                         if (!spreadLimitLoggedThisRun) {
                             spreadLimitLoggedThisRun = true;
-                            Log.record("农场施肥⏭️已达次数上限[" + usedTimes + "/" + target + "]");
+                            Log.record("农场施肥⏭️跳过#本轮达配置次数[" + usedTimes + "/" + target
+                                    + "]#服务端今日仍剩[" + leftTimes + "次]");
                         }
                         return false;
                     }
@@ -3305,7 +3367,8 @@ public class AntOrchard extends ModelTask {
      * `doFarmTask` 已发出、但响应不足以判定成败的任务：{@code taskId -> 标题}。
      * <p>由 {@link #verifyPendingTasksByList()} 在列表处理完后用任务列表状态核对。
      */
-    private static final LinkedHashMap<String, String> pendingVerifyTasks = new LinkedHashMap<>();
+    private static final Map<String, String> pendingVerifyTasks =
+            Collections.synchronizedMap(new LinkedHashMap<String, String>());
 
     /** 同轮核对配置（见 TaskAlternative.verify） */
     private static final TaskAlternative.VerifyConfig VERIFY_CFG = new TaskAlternative.VerifyConfig(
@@ -4050,9 +4113,9 @@ public class AntOrchard extends ModelTask {
                 String groupId = child.optString("groupId");
                 String sceneCode = child.optString("sceneCode");
 
-                if ("GROUP_1_STEP_3_GAME_WZZT_30s".equals(groupId)) {
-                    continue;
-                }
+                // 原先这里把 GROUP_1_STEP_3_GAME_WZZT_30s 无条件 continue 掉：
+                // 第 1 轮三个子任务只做两个，轮次永远到不了 FINISHED，后面几轮也就卡住。
+                // 现在按 actionType 正常处理，能做就做，做不了由下面的 default 记一行。
 
                 Log.record("------ 开始处理子任务 " + i + " | ID=" + childTaskId + " ------");
 
@@ -4094,11 +4157,13 @@ public class AntOrchard extends ModelTask {
                         break;
 
                     case "VISIT":
-                        // 广告任务处理（简化为直接完成）
+                        // 广告/逛一逛任务：只做完成上报，不跳页面。
+                        // 这里原本要求必须有 taskDisplayConfig.targetUrl，没有就 continue 掉，
+                        // 结果「逛一逛芝麻黄金」这类子任务永远不做，整轮卡在 TODO、后面几轮解锁不了。
+                        // targetUrl 只用于跳转，上报走的是 finishTask(场景号, 子任务ID)，缺了也照常尝试。
                         JSONObject displayCfg = child.optJSONObject("taskDisplayConfig");
                         if (displayCfg == null || displayCfg.optString("targetUrl", "").isEmpty()) {
-                            Log.record("任务没有 taskDisplayConfig，无法继续");
-                            continue;
+                            Log.record("子任务无 targetUrl，仍按完成上报尝试：" + childTaskId);
                         }
 
                         // 走统一策略：完成后按列表核对；400000040 时由策略代为伪申报

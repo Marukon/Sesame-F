@@ -20,6 +20,9 @@ import io.github.daqinshihuang.sesame.util.StringUtil;
  *
  * 该文件不区分账号，模块 App 与支付宝注入进程共用同一份：
  * accountSwitchEnabled              是否开启自动切换登录账号
+ * performanceModeEnabled            是否启用全局执行强度
+ * performanceModeLevel              执行强度档位：0 稳字当头、1 轻装上阵、2 解除封印、3 火力全开
+ * threadConcurrency                 同时运行的模型数（2-8，默认 2），与执行强度相互独立
  * accountSwitchIntervalMinutes      切号等待间隔(分钟，每个账号的最短停留时长；0=按一个执行周期)
  * accountSwitchRoundIntervalMinutes 切号轮次间隔(分钟，0=立即开始下一轮)
  * accountSwitchAccounts             账号列表，顺序即切号顺序，循环执行
@@ -59,8 +62,13 @@ public final class AccountSwitchConfig {
 
     private static final String TAG = AccountSwitchConfig.class.getSimpleName();
     private static final int MAX_INTERVAL_MINUTES = AccountSwitchPolicy.MAX_INTERVAL_MINUTES;
-    /** 读缓存有效期：任务与界面都会高频读取，过期后重新读盘 */
-    private static final long CACHE_TTL_NANOS = 1_000_000_000L;
+    /**
+     * 读缓存有效期：任务与界面都会高频读取，过期后重新读盘。
+     * <p>命中与否先比对文件 mtime，外部改了配置（哪怕只差 1 毫秒）都会立刻重载，
+     * 所以这里只决定「文件没变时还要不要白读一遍 JSON」；切号调度器每 3 秒一跳，
+     * 原来 1 秒的 TTL 等于每跳都重新解析一遍配置，纯属空耗 CPU。
+     */
+    private static final long CACHE_TTL_NANOS = 20_000_000_000L;
 
     private static final Object LOCK = new Object();
 
@@ -195,6 +203,20 @@ public final class AccountSwitchConfig {
 
     public static synchronized boolean setAccountSwitchEnabled(boolean enabled) {
         return mutateAndWrite(Field.ENABLED, s -> s.setAccountSwitchEnabled(enabled));
+    }
+
+    public static synchronized boolean setPerformanceModeEnabled(boolean enabled) {
+        return mutateAndWrite(Field.PERFORMANCE_MODE_ENABLED, s -> s.setPerformanceModeEnabled(enabled));
+    }
+
+    public static synchronized boolean setPerformanceModeLevel(int level) {
+        int normalized = PerformanceMode.Level.fromIndex(level).getIndex();
+        return mutateAndWrite(Field.PERFORMANCE_MODE_LEVEL, s -> s.setPerformanceModeLevel(normalized));
+    }
+
+    /** 线程数：与执行强度正交，改完立即生效（下一轮派发即按新值放行）。 */
+    public static synchronized boolean setThreadConcurrency(int value) {
+        return mutateAndWrite(Field.THREAD_CONCURRENCY, s -> s.setThreadConcurrency(value));
     }
 
     public static synchronized boolean setAccountSwitchIntervalMinutes(int minutes) {
@@ -406,6 +428,24 @@ public final class AccountSwitchConfig {
                 target.setAccountSwitchEnabled(source.isAccountSwitchEnabled());
             }
         },
+        PERFORMANCE_MODE_ENABLED {
+            @Override
+            void applyTo(Snapshot target, Snapshot source) {
+                target.setPerformanceModeEnabled(source.isPerformanceModeEnabled());
+            }
+        },
+        PERFORMANCE_MODE_LEVEL {
+            @Override
+            void applyTo(Snapshot target, Snapshot source) {
+                target.setPerformanceModeLevel(source.getPerformanceModeLevel());
+            }
+        },
+        THREAD_CONCURRENCY {
+            @Override
+            void applyTo(Snapshot target, Snapshot source) {
+                target.setThreadConcurrency(source.getThreadConcurrency());
+            }
+        },
         INTERVAL {
             @Override
             void applyTo(Snapshot target, Snapshot source) {
@@ -595,6 +635,9 @@ public final class AccountSwitchConfig {
         try {
             JSONObject json = new JSONObject(text);
             snapshot.setAccountSwitchEnabled(json.optBoolean("accountSwitchEnabled", false));
+            snapshot.setPerformanceModeEnabled(json.optBoolean("performanceModeEnabled", false));
+            snapshot.setPerformanceModeLevel(json.optInt("performanceModeLevel", 0));
+            snapshot.setThreadConcurrency(json.optInt("threadConcurrency", 2));
             snapshot.setAccountSwitchIntervalMinutes(
                     clampMinutes(json.optInt("accountSwitchIntervalMinutes", 0)));
             snapshot.setAccountSwitchRoundIntervalMinutes(
@@ -700,6 +743,9 @@ public final class AccountSwitchConfig {
         try {
             JSONObject json = new JSONObject();
             json.put("accountSwitchEnabled", snapshot.isAccountSwitchEnabled());
+            json.put("performanceModeEnabled", snapshot.isPerformanceModeEnabled());
+            json.put("performanceModeLevel", snapshot.getPerformanceModeLevel());
+            json.put("threadConcurrency", snapshot.getThreadConcurrency());
             json.put("accountSwitchIntervalMinutes",
                     clampMinutes(snapshot.getAccountSwitchIntervalMinutes()));
             json.put("accountSwitchRoundIntervalMinutes",
@@ -956,6 +1002,11 @@ public final class AccountSwitchConfig {
     public static final class Snapshot {
 
         private boolean accountSwitchEnabled;
+        /** 全局执行强度总开关与档位，默认关闭、稳字当头。 */
+        private boolean performanceModeEnabled;
+        private int performanceModeLevel;
+        /** 同时运行的模型数，2-8，默认 2；与执行强度相互独立 */
+        private int threadConcurrency = 2;
         private int accountSwitchIntervalMinutes;
         private int accountSwitchRoundIntervalMinutes;
         private String accountSwitchFinalAccountUid = "";
@@ -1002,6 +1053,31 @@ public final class AccountSwitchConfig {
 
         public void setAccountSwitchEnabled(boolean accountSwitchEnabled) {
             this.accountSwitchEnabled = accountSwitchEnabled;
+        }
+
+        public boolean isPerformanceModeEnabled() {
+            return performanceModeEnabled;
+        }
+
+        public void setPerformanceModeEnabled(boolean performanceModeEnabled) {
+            this.performanceModeEnabled = performanceModeEnabled;
+        }
+
+        public int getPerformanceModeLevel() {
+            return performanceModeLevel;
+        }
+
+        public void setPerformanceModeLevel(int performanceModeLevel) {
+            this.performanceModeLevel = PerformanceMode.Level.fromIndex(performanceModeLevel).getIndex();
+        }
+
+        public int getThreadConcurrency() {
+            return threadConcurrency;
+        }
+
+        public void setThreadConcurrency(int threadConcurrency) {
+            // 越界或配置损坏一律回到最保守的 2，不能意外放大并发
+            this.threadConcurrency = Math.max(2, Math.min(8, threadConcurrency));
         }
 
         public int getAccountSwitchIntervalMinutes() {
@@ -1109,6 +1185,9 @@ public final class AccountSwitchConfig {
         public Snapshot copy() {
             Snapshot copy = new Snapshot();
             copy.accountSwitchEnabled = accountSwitchEnabled;
+            copy.performanceModeEnabled = performanceModeEnabled;
+            copy.performanceModeLevel = performanceModeLevel;
+            copy.threadConcurrency = threadConcurrency;
             copy.accountSwitchIntervalMinutes = accountSwitchIntervalMinutes;
             copy.accountSwitchRoundIntervalMinutes = accountSwitchRoundIntervalMinutes;
             copy.accountSwitchFinalAccountUid = accountSwitchFinalAccountUid;

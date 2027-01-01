@@ -2,6 +2,7 @@ package io.github.daqinshihuang.sesame.model.task.antMember;
 
 import org.json.JSONObject;
 
+import io.github.daqinshihuang.sesame.data.PerformanceMode;
 import io.github.daqinshihuang.sesame.util.TimeUtil;
 
 /**
@@ -34,6 +35,10 @@ public final class MemberRequestGate {
     private final MemberActionPacer pacer;
     private final MemberLoopGuard guard;
     private final BudgetGate budgetGate;
+    /** 核心入口分类：预算耗尽时仍放行（只受节拍、同 key 上限与熔断约束）。 */
+    private final java.util.Set<String> coreCategories;
+    /** 核心入口接口（key 的接口路径部分）：预算耗尽时仍放行。 */
+    private final java.util.Set<String> coreApis;
     private String dayKey = "";
 
     public MemberRequestGate(String scope) {
@@ -45,10 +50,21 @@ public final class MemberRequestGate {
     }
 
     public MemberRequestGate(String scope, MemberActionPacer pacer, MemberLoopGuard guard, BudgetGate budgetGate) {
+        this(scope, pacer, guard, budgetGate, null, null);
+    }
+
+    /**
+     * @param coreCategories 不允许被每日预算拦下的分类（如模块的唯一入口所在分类），可为空
+     * @param coreApis       不允许被每日预算拦下的接口路径，可为空
+     */
+    public MemberRequestGate(String scope, MemberActionPacer pacer, MemberLoopGuard guard, BudgetGate budgetGate,
+                            java.util.Set<String> coreCategories, java.util.Set<String> coreApis) {
         this.scope = scope == null ? "" : scope.trim();
         this.pacer = pacer == null ? new MemberActionPacer() : pacer;
         this.guard = guard == null ? new MemberLoopGuard() : guard;
         this.budgetGate = budgetGate;
+        this.coreCategories = coreCategories;
+        this.coreApis = coreApis;
     }
 
     /** 轮询型模块每轮开头调用：重置节拍与守卫，并记录当前业务日。 */
@@ -73,13 +89,42 @@ public final class MemberRequestGate {
         }
     }
 
-    /** 扣一次共享的会员每日预算；超限时由 BaseAntMember 按分类打当日日志。未注入预算入口时放行（仅限单测/独立使用）。 */
-    public boolean consumeBudget(String category) {
+    /**
+     * 扣一次共享的会员每日预算；超限时由各模块按分类打当日日志。
+     * <p>额度用完只跳过当前这一项，不熔断整轮：一个分类（例如运动「其它」）打满时，
+     * 同轮其它分类的步骤仍然要跑完。3.9.0 曾按「连续三类都打满就提前收尾」处理，
+     * 实测表现为模块整轮 0 秒结束（运动中心一次就停掉文体中心/抢好友/任务等全部子步骤），
+     * 用户体感明显弱于 3.8.2，因此改回「只跳过被拒的那一次请求」。
+     */
+    public synchronized boolean consumeBudget(String category) {
+        // 火力全开不再消耗或校验每日预算；其它档位保持模块自己的额度。
+        if (PerformanceMode.isUnlimitedBudget()) {
+            return true;
+        }
         BudgetGate gate = budgetGate;
         if (gate == null) {
             return true;
         }
         return gate.consume(category);
+    }
+
+    /**
+     * 是否属于「核心入口」：分类或接口命中即视为核心，不扣也不校验每日预算。
+     *
+     * <p>用于模块唯一入口（运动中心上报步数、神奇海洋状态/首页）这类接口——它们被预算拦下时，
+     * 整个模块当天连状态都读不到，表现成「本轮无操作、RPC 0 次」，用户看到的就是这个任务不干活。
+     * 核心入口仍受节拍、同 key 单轮上限与风控熔断约束，不会无限刷。
+     */
+    public boolean isCore(String key, String category) {
+        if (category != null && coreCategories != null && coreCategories.contains(category)) {
+            return true;
+        }
+        if (key == null || coreApis == null || coreApis.isEmpty()) {
+            return false;
+        }
+        int bar = key.indexOf('|');
+        String api = (bar < 0 ? key : key.substring(0, bar)).trim();
+        return coreApis.contains(api);
     }
 
     /** 占一次本轮请求预算。 */
@@ -119,6 +164,10 @@ public final class MemberRequestGate {
 
     /** 是否还能发起请求：节拍器与守卫都未熔断。 */
     public boolean isStopped() {
+        // 轻装上阵起关闭中央熔断闸门；独立的风控/冷却由 ServerGuard 保留到解除封印。
+        if (PerformanceMode.isCircuitBreakerOff()) {
+            return false;
+        }
         return pacer.isStopped() || guard.isStopped();
     }
 
@@ -153,7 +202,7 @@ public final class MemberRequestGate {
 
     /** 按节拍器等待到下一次可请求；已熔断时不再等待（调用方应检查 {@link #isStopped()} 退出循环）。 */
     public void sleep() {
-        if (isStopped()) {
+        if (PerformanceMode.isCooldownOff() || isStopped()) {
             return;
         }
         long wait = pacer.delayBeforeNext(System.currentTimeMillis());
@@ -164,7 +213,7 @@ public final class MemberRequestGate {
 
     /** 距下一次可请求的等待毫秒数（不真实等待，供埋点与测试）。 */
     public long delayBeforeNext(long nowMillis) {
-        return pacer.delayBeforeNext(nowMillis);
+        return PerformanceMode.isCooldownOff() ? 0L : pacer.delayBeforeNext(nowMillis);
     }
 
     /** 轮末登记本轮摘要：连续多轮摘要无变化判定无进展。 */
